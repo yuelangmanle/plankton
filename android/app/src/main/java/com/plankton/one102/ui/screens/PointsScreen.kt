@@ -30,6 +30,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -51,10 +52,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardActions
@@ -75,6 +78,8 @@ import com.plankton.one102.ui.MainViewModel
 import com.plankton.one102.ui.components.GlassBackground
 import com.plankton.one102.ui.components.GlassCard
 import com.plankton.one102.ui.components.GlassContent
+import com.plankton.one102.ui.components.IosHairlineDivider
+import com.plankton.one102.ui.components.IosSegmentedControl
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 
@@ -207,6 +212,9 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
     var importBusy by remember { mutableStateOf(false) }
     var importMessage by remember { mutableStateOf<String?>(null) }
     var bulkExpanded by rememberSaveable { mutableStateOf(false) }
+    var viewMode by rememberSaveable { mutableStateOf(0) } // 0=单条精编, 1=表格速览
+    var confirmDeletePoint by remember { mutableStateOf(false) }
+    var confirmClearAllVc by remember { mutableStateOf(false) }
 
     val ds = dataset ?: run {
         GlassBackground {
@@ -404,10 +412,134 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("采样点", style = MaterialTheme.typography.titleLarge)
+            IosSegmentedControl(
+                options = listOf("单条精编", "表格速览（批量填体积）"),
+                selectedIndex = viewMode,
+                onSelected = { viewMode = it },
+            )
+            if (viewMode == 1) {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("全部采样点（${points.size}）", style = MaterialTheme.typography.titleMedium)
+                            OutlinedButton(onClick = ::addPointAndGo) { Text("＋ 新增") }
+                        }
+                        Text(
+                            "一屏快速查看并修改所有点位名称、浓缩体积（mL）和原水体积（L），也支持一键统一填充全部点位体积。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        var fillVcText by rememberSaveable(ds.id) { mutableStateOf("") }
+                        var fillVoText by rememberSaveable(ds.id) { mutableStateOf(settings.defaultVOrigL.toString()) }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = fillVcText,
+                                onValueChange = { fillVcText = it },
+                                label = { Text("统一浓缩(mL)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = fillVoText,
+                                onValueChange = { fillVoText = it },
+                                label = { Text("统一原水(L)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                onClick = {
+                                    val vcVal = fillVcText.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+                                    val voVal = fillVoText.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+                                    if (vcVal == null && voVal == null) {
+                                        Toast.makeText(context, "请至少输入有效的浓缩体积或原水体积", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    viewModel.updateCurrentDataset { cur ->
+                                        cur.copy(
+                                            points = cur.points.map { p ->
+                                                p.copy(
+                                                    vConcMl = vcVal ?: p.vConcMl,
+                                                    vOrigL = voVal ?: p.vOrigL,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    Toast.makeText(context, "已批量填充全部 ${points.size} 个点位体积", Toast.LENGTH_SHORT).show()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            ) { Text("批量填") }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("点位名", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1.1f))
+                            Text("浓缩体积(mL)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                            Text("原水(L)", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(0.8f))
+                        }
+                        IosHairlineDivider()
+                        points.forEachIndexed { idx, pt ->
+                            var rowLabel by remember(pt.id, pt.label) { mutableStateOf(pt.label) }
+                            var rowVc by remember(pt.id, pt.vConcMl) { mutableStateOf(pt.vConcMl?.toString() ?: "") }
+                            var rowVo by remember(pt.id, pt.vOrigL) { mutableStateOf(pt.vOrigL.toString()) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = rowLabel,
+                                    onValueChange = { v ->
+                                        rowLabel = v
+                                        val (s, d) = resolveSiteAndDepthForPoint(label = v, site = null, depthM = null)
+                                        updatePoint(pt.id) { it.copy(label = v, site = s, depthM = d) }
+                                    },
+                                    singleLine = true,
+                                    placeholder = { Text("${idx + 1}") },
+                                    modifier = Modifier.weight(1.1f),
+                                )
+                                OutlinedTextField(
+                                    value = rowVc,
+                                    onValueChange = { v ->
+                                        rowVc = v
+                                        val t = v.trim()
+                                        if (t.isEmpty()) {
+                                            updatePoint(pt.id) { it.copy(vConcMl = null) }
+                                        } else {
+                                            t.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.let { num ->
+                                                updatePoint(pt.id) { it.copy(vConcMl = num) }
+                                            }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    placeholder = { Text("mL") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = rowVo,
+                                    onValueChange = { v ->
+                                        rowVo = v
+                                        v.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.let { num ->
+                                            updatePoint(pt.id) { it.copy(vOrigL = num) }
+                                        }
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(0.8f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             Text(
-                "建议：按顺序录入每条采样点的“浓缩体积（mL）”。输入后可点“下一条”（末尾回到第一条）。点位名称可自定义；原水体积默认 20 L，可修改。",
+                "建议：按顺序录入每条采样点的“浓缩体积（mL）”。点位名称可自定义；原水体积默认 20 L，可修改。",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
             GlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -447,14 +579,8 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             val enabled = strat.enabled
                             if (!enabled) {
+                                Button(onClick = {}) { Text("✓ 不分层") }
                                 OutlinedButton(
-                                    onClick = {
-                                        viewModel.updateCurrentDataset { cur ->
-                                            cur.copy(stratification = cur.stratification.copy(enabled = false))
-                                        }
-                                    },
-                                ) { Text("不分层") }
-                                Button(
                                     onClick = {
                                         viewModel.updateCurrentDataset { cur ->
                                             val nextPoints = cur.points.mapIndexed { idx, p ->
@@ -479,10 +605,31 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                                     },
                                 ) { Text("分层") }
                             } else {
-                                Button(
-                                    onClick = { viewModel.updateCurrentDataset { cur -> cur.copy(stratification = cur.stratification.copy(enabled = false)) } },
+                                OutlinedButton(
+                                    onClick = {
+                                        viewModel.updateCurrentDataset { cur ->
+                                            val restoredPoints = cur.points.map { p ->
+                                                val cleanLabel = p.label.trim()
+                                                val hasZeroSuffix = Regex("""-0(?:\.0+)?$""").containsMatchIn(cleanLabel)
+                                                val depthVal = p.depthM
+                                                val isZeroDepth = (depthVal != null && kotlin.math.abs(depthVal) < 1e-9) || hasZeroSuffix
+                                                if (isZeroDepth) {
+                                                    val restoredSite = p.site?.trim().takeIf { !it.isNullOrBlank() }
+                                                        ?: cleanLabel.replace(Regex("""-0(?:\.0+)?$"""), "").trim().ifBlank { cleanLabel }
+                                                    p.copy(label = restoredSite, site = restoredSite, depthM = null)
+                                                } else {
+                                                    p
+                                                }
+                                            }
+                                            cur.copy(
+                                                points = restoredPoints,
+                                                stratification = cur.stratification.copy(enabled = false),
+                                            )
+                                        }
+                                        Toast.makeText(context, "已切回不分层，并自动恢复点位原名", Toast.LENGTH_SHORT).show()
+                                    },
                                 ) { Text("不分层") }
-                                OutlinedButton(onClick = {}) { Text("分层") }
+                                Button(onClick = {}) { Text("✓ 分层") }
                             }
                         }
                     }
@@ -624,7 +771,7 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                     )
                     Button(
                         enabled = !importBusy,
-                        onClick = { importLauncher.launch(arrayOf(MIME_XLSX)) },
+                        onClick = { importLauncher.launch(arrayOf(MIME_XLSX, "application/vnd.ms-excel", "*/*")) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (importBusy) {
@@ -690,12 +837,43 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                                 ) { Text("应用默认原水") }
                             }
                             OutlinedButton(
-                                onClick = {
-                                    viewModel.updateCurrentDataset { cur -> cur.copy(points = cur.points.map { p -> p.copy(vConcMl = null) }) }
-                                    Toast.makeText(context, "已清空全部浓缩体积", Toast.LENGTH_SHORT).show()
-                                },
+                                onClick = { confirmClearAllVc = true },
                                 modifier = Modifier.fillMaxWidth(),
                             ) { Text("清空全部浓缩体积") }
+                            IosHairlineDivider()
+                            var frameText by remember(ds.id, ds.countFrameVolumeMl) { mutableStateOf(ds.countFrameVolumeMl.toString()) }
+                            Text("计数框等效体积系数（公式分母，默认 1.3 mL）", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "密度公式：density = (n / 系数) × (Vc / Vo)。不同计数框（如 1.0 mL / 0.5 mL / 0.1 mL）可按需调整。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(1.3, 1.0, 0.5, 0.1).forEach { preset ->
+                                    val active = kotlin.math.abs(ds.countFrameVolumeMl - preset) < 1e-6
+                                    OutlinedButton(
+                                        onClick = {
+                                            frameText = preset.toString()
+                                            viewModel.updateCurrentDataset { cur -> cur.copy(countFrameVolumeMl = preset) }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                    ) { Text(if (active) "✓ $preset" else "$preset") }
+                                }
+                            }
+                            OutlinedTextField(
+                                value = frameText,
+                                onValueChange = { v ->
+                                    frameText = v
+                                    v.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }?.let { num ->
+                                        viewModel.updateCurrentDataset { cur -> cur.copy(countFrameVolumeMl = num) }
+                                    }
+                                },
+                                label = { Text("自定义计数框系数（mL）") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
                 }
@@ -896,11 +1074,24 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                             keyboardActions = KeyboardActions(onDone = { goNext(false) }),
                         )
 
+                        var envNoteText by remember(activePoint.id, activePoint.envNote) { mutableStateOf(activePoint.envNote) }
+                        OutlinedTextField(
+                            value = envNoteText,
+                            onValueChange = { v ->
+                                envNoteText = v
+                                updatePoint(activePoint.id) { p -> p.copy(envNote = v) }
+                            },
+                            label = { Text("现场环境备注（可选：水温/透明度/溶氧/日期）") },
+                            placeholder = { Text("例如：水温24.5℃，透明度1.2m，DO 7.8mg/L") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedButton(enabled = safeIndex > 0, onClick = { moveActivePoint(-1) }) { Text("上移") }
                             OutlinedButton(enabled = safeIndex < points.size - 1, onClick = { moveActivePoint(1) }) { Text("下移") }
                             Spacer(Modifier.weight(1f))
-                            OutlinedButton(onClick = ::deleteActivePoint) { Text("删除这条") }
+                            OutlinedButton(onClick = { confirmDeletePoint = true }) { Text("删除这条") }
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -962,23 +1153,65 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                             ) {
                                 for ((i, p) in points.withIndex()) {
                                     val label = p.label.ifBlank { "${i + 1}" }
+                                    val isCurrent = p.id == activePointId
                                     Surface(
                                         modifier = Modifier.clickable { activePointId = p.id },
                                         shape = MaterialTheme.shapes.large,
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(
+                                            width = if (isCurrent) 1.5.dp else 1.dp,
+                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                        ),
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                                     ) {
                                         Text(
-                                            label,
+                                            if (isCurrent) "✓ $label" else label,
                                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                                             style = MaterialTheme.typography.bodyMedium,
+                                            color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                                         )
                                     }
                                 }
                             }
                         } else {
+                            val haptic = LocalHapticFeedback.current
+                            fun moveSelectedBlock(delta: Int) {
+                                val selected = selectedPointIds
+                                if (selected.isEmpty()) return
+                                viewModel.updateCurrentDataset { cur ->
+                                    val list = cur.points.toMutableList()
+                                    if (delta < 0) {
+                                        for (i in 1 until list.size) {
+                                            if (list[i].id in selected && list[i - 1].id !in selected) {
+                                                val tmp = list[i - 1]
+                                                list[i - 1] = list[i]
+                                                list[i] = tmp
+                                            }
+                                        }
+                                    } else {
+                                        for (i in list.lastIndex - 1 downTo 0) {
+                                            if (list[i].id in selected && list[i + 1].id !in selected) {
+                                                val tmp = list[i + 1]
+                                                list[i + 1] = list[i]
+                                                list[i] = tmp
+                                            }
+                                        }
+                                    }
+                                    cur.copy(points = list)
+                                }
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            fun moveSelectedToEdge(toTop: Boolean) {
+                                val selected = selectedPointIds
+                                if (selected.isEmpty()) return
+                                viewModel.updateCurrentDataset { cur ->
+                                    val chosen = cur.points.filter { it.id in selected }
+                                    val rest = cur.points.filter { it.id !in selected }
+                                    cur.copy(points = if (toTop) chosen + rest else rest + chosen)
+                                }
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
                             Text(
-                                "提示：长按拖动点位排序，松手完成调整。",
+                                "提示：长按拖动点位跟手排序；多选时也可用下方按钮成组上下移动或置顶/置底，零抖动更顺手。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                             )
@@ -995,24 +1228,42 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                                             if (!checked) selectedPointIds = emptySet()
                                         },
                                     )
-                                    Text("多选拖动", style = MaterialTheme.typography.bodySmall)
+                                    Text("多选排序", style = MaterialTheme.typography.bodySmall)
                                 }
                                 TextButton(
                                     enabled = selectedPointIds.isNotEmpty(),
                                     onClick = { selectedPointIds = emptySet() },
-                                ) { Text("清空选择") }
+                                ) { Text("清空选择(${selectedPointIds.size})") }
+                            }
+                            GlassContent(visible = multiDragEnabled && selectedPointIds.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    OutlinedButton(onClick = { moveSelectedToEdge(true) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) { Text("置顶") }
+                                    OutlinedButton(onClick = { moveSelectedBlock(-1) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) { Text("上移") }
+                                    OutlinedButton(onClick = { moveSelectedBlock(1) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) { Text("下移") }
+                                    OutlinedButton(onClick = { moveSelectedToEdge(false) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)) { Text("置底") }
+                                }
                             }
                             LazyColumn(
                                 state = reorderListState,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(max = 360.dp)
+                                    .heightIn(max = 380.dp)
                                     .pointerInput(dragDropState) {
                                         detectDragGesturesAfterLongPress(
-                                            onDragStart = { offset -> dragDropState.onDragStart(offset) },
+                                            onDragStart = { offset ->
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                dragDropState.onDragStart(offset)
+                                            },
                                             onDrag = { change, dragAmount ->
                                                 change.consume()
+                                                val prevTarget = dragDropState.targetIndex
                                                 dragDropState.onDrag(dragAmount)
+                                                if (dragDropState.targetIndex != prevTarget) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                }
                                             },
                                             onDragEnd = { dragDropState.onDragEnd() },
                                             onDragCancel = { dragDropState.onDragCancel() },
@@ -1040,31 +1291,33 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                                     }
                                     val scale by animateFloatAsState(
                                         targetValue = when {
-                                            isDragging -> 1.03f
-                                            groupCollapsed -> 0.98f
+                                            isDragging -> 1.025f
+                                            groupCollapsed -> 0.97f
                                             else -> 1f
                                         },
-                                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                                         label = "pointDragScale",
                                     )
                                     val itemAlpha by animateFloatAsState(
-                                        targetValue = if (groupCollapsed) 0.45f else 1f,
-                                        animationSpec = spring(stiffness = Spring.StiffnessLow),
+                                        targetValue = if (groupCollapsed) 0.48f else 1f,
+                                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
                                         label = "pointDragAlpha",
                                     )
                                     val elevation by animateDpAsState(
-                                        targetValue = if (isDragging) 8.dp else 0.dp,
-                                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                        targetValue = if (isDragging) 10.dp else 0.dp,
+                                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
                                         label = "pointDragElevation",
                                     )
-                                    val displacement by animateFloatAsState(
-                                        targetValue = groupDisplacementTarget,
+                                    // 关键修复：被拖动的卡片 1:1 紧跟手指（无弹簧延迟），其余让位卡片采用无回弹非线性弹簧丝滑滑动，彻底消除一跳一跳与闪烁！
+                                    val neighborDisplacement by animateFloatAsState(
+                                        targetValue = if (isDragging || dragDropState.draggingItemIndex == null) 0f else groupDisplacementTarget,
                                         animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessLow,
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMediumLow,
                                         ),
                                         label = "pointDragDisplace",
                                     )
+                                    val displacement = if (isDragging) dragDropState.draggingItemOffset else neighborDisplacement
                                     val bg = when {
                                         isDragging -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                                         multiDragEnabled && isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
@@ -1137,5 +1390,40 @@ fun PointsScreen(viewModel: MainViewModel, padding: PaddingValues) {
 
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (confirmDeletePoint && bulkPoint != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDeletePoint = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeletePoint = false
+                        deleteActivePoint()
+                    },
+                ) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeletePoint = false }) { Text("取消") } },
+            title = { Text("删除采样点") },
+            text = { Text("确定要删除采样点「${bulkPoint.label.ifBlank { "第 ${safeIndex + 1} 条" }}」及其对应的所有物种计数吗？") },
+        )
+    }
+
+    if (confirmClearAllVc) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAllVc = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearAllVc = false
+                        viewModel.updateCurrentDataset { cur -> cur.copy(points = cur.points.map { p -> p.copy(vConcMl = null) }) }
+                        Toast.makeText(context, "已清空全部浓缩体积", Toast.LENGTH_SHORT).show()
+                    },
+                ) { Text("确认清空", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmClearAllVc = false }) { Text("取消") } },
+            title = { Text("清空全部浓缩体积") },
+            text = { Text("确定要清空当前数据集全部 ${points.size} 个采样点的浓缩体积吗？") },
+        )
     }
 }

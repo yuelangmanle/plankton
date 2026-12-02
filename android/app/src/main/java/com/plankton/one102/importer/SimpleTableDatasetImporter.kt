@@ -88,6 +88,21 @@ suspend fun importDatasetFromSimpleTableExcel(
     uri: Uri,
     defaultVOrigL: Double,
 ): Dataset = withContext(Dispatchers.IO) {
+    val strictResult = runCatching {
+        importDatasetFromSimpleTableExcelStrict(contentResolver, uri, defaultVOrigL)
+    }
+    if (strictResult.isSuccess) return@withContext strictResult.getOrThrow()
+    // 兼容不规范的简表文件：自动回退到智能导入器
+    val smart = runCatching { importDatasetSmart(contentResolver, uri, defaultVOrigL) }
+    if (smart.isSuccess) return@withContext smart.getOrThrow().dataset
+    throw (strictResult.exceptionOrNull() ?: IllegalArgumentException("无法解析简表文件"))
+}
+
+private suspend fun importDatasetFromSimpleTableExcelStrict(
+    contentResolver: ContentResolver,
+    uri: Uri,
+    defaultVOrigL: Double,
+): Dataset = withContext(Dispatchers.IO) {
     contentResolver.openInputStream(uri)?.use { input ->
         val wb = WorkbookFactory.create(input)
         try {

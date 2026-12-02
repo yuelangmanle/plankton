@@ -119,9 +119,9 @@ class ApiTaskExecutor(private val client: ChatCompletionClient = ChatCompletionC
                 client = client,
                 api = connection.toConfig(),
                 prompt = prompt,
-                maxTokens = maxTokens ?: 2200,
-                continuationTokens = 1400,
-                maxRounds = 2,
+                maxTokens = maxTokens ?: 16384,
+                continuationTokens = 16384,
+                maxRounds = 4,
             )
             onRecord(record(task, connection, true, "OK", start, fallback))
             RoutedApiResult(primaryText = text, primaryConnection = connection, fallbackUsed = fallback)

@@ -141,11 +141,11 @@ fun OpsCenterScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(tokens.sectionGap),
         ) {
-            Text("运营中心", style = MaterialTheme.typography.titleLarge)
+            Text("效率工具箱", style = MaterialTheme.typography.titleLarge)
             Text(
-                "把导入模板、异常修复、现场录入、语音宏、导出任务与质量趋势集中管理。",
+                "这里收录了 4 类常用辅助工具（不影响主流程，按需使用）：① 数据库 Excel 导入列映射模板；② 当前数据质检与一键补齐；③ 户外现场录入与快捷指令；④ 最近导出记录与恢复快照。",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f),
             )
 
             GlassCard(modifier = Modifier.fillMaxWidth()) {
@@ -153,9 +153,9 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("导入模板中心", style = MaterialTheme.typography.titleMedium)
+                    Text("一、数据库 Excel 导入列映射模板", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "模板会直接驱动数据库 Excel 导入。说明=用途；字段映射=真实导入列号（如 A/B/C 或数字列号）。保存后可设为当前生效模板。",
+                        "用途：仅在「数据库」页导入自定义物种/湿重 Excel 时生效，告诉软件中文名、拉丁名、湿重和分类分别在哪一列（如 A/B/C）。数据集导入会自动智能识别，无需在这里配置。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -209,8 +209,13 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("异常数据工作台", style = MaterialTheme.typography.titleMedium)
-                    Text("当前数据评分：$score（错误 $errCount · 警告 $warnCount · 提示 $infoCount）")
+                    Text("二、当前数据质检与一键补齐", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "用途：自动检查当前数据集缺失的浓缩体积、分类和湿重，支持一键补齐默认项，避免导出前遗漏。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                    Text("当前数据完整度评分：$score（错误 $errCount · 警告 $warnCount · 提示 $infoCount）")
                     if (issues.isEmpty()) {
                         Text("当前未发现异常。", style = MaterialTheme.typography.bodySmall)
                     } else {
@@ -232,7 +237,7 @@ fun OpsCenterScreen(
                                         .toSet()
                                     cur.copy(
                                         points = cur.points.map { p ->
-                                            if (p.id in usedPointIds && (p.vConcMl == null || p.vConcMl <= 0.0)) {
+                                            if (p.id in usedPointIds && (p.vConcMl ?: 0.0) <= 0.0) {
                                                 p.copy(vConcMl = 1.0)
                                             } else {
                                                 p
@@ -284,9 +289,9 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("现场录入模式", style = MaterialTheme.typography.titleMedium)
+                    Text("三、户外现场录入设置", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "大按钮/单手区/防误触/自动续录，适配户外快速录入。",
+                        "用途：在采样现场单手快速计数时，开启防误触和自动续录，一键进入大按钮专注录入页。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -319,9 +324,9 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("语音指令宏", style = MaterialTheme.typography.titleMedium)
+                    Text("常用快捷指令（一键执行）", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "保存常用语音/文本指令为快捷宏，一键执行。",
+                        "用途：把高频操作（如清空当前点位、导出表1/表2、检查缺失项）存成按钮，点一下直接执行。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -420,9 +425,9 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("导出任务中心", style = MaterialTheme.typography.titleMedium)
+                    Text("四、最近导出记录与恢复快照", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "最近导出记录、快照与重试入口。",
+                        "用途：查看上次导出的时间与保存路径，以及自动留存的只读备份快照，方便回溯或重导。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -454,9 +459,9 @@ fun OpsCenterScreen(
                     modifier = Modifier.padding(tokens.blockPadding),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("数据质量趋势", style = MaterialTheme.typography.titleMedium)
+                    Text("近期数据集质量对比", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "按时间展示完整度评分与异常数量变化。",
+                        "对比最近 8 份数据集的完整度评分与待处理异常数量，便于快速定位未整理完的批次。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )

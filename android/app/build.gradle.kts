@@ -22,8 +22,8 @@ android {
         applicationId = "com.plankton.one102"
         minSdk = 34
         targetSdk = 35
-        versionCode = 760
-        versionName = "7.6"
+        versionCode = 850
+        versionName = "8.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -51,6 +51,15 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+        // 独立测试版：使用不同 applicationIdSuffix（com.plankton.one102.test）与独立应用名，
+        // 可与手机上已安装的正式版并存，无需 release 密钥且不会覆盖旧数据。
+        create("beta") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".test"
+            versionNameSuffix = "-test"
+            resValue("string", "app_name", "浮游动物一体化(测试)")
+            matchingFallbacks += listOf("debug")
         }
     }
 
@@ -106,10 +115,10 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
 
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(project(":core-calc"))
+    implementation(project(":core-export"))
 
-    // Excel export (template-driven) - Apache POI.
-    implementation("org.apache.poi:poi-ooxml:5.2.5")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
@@ -131,4 +140,14 @@ afterEvaluate {
     }
 
     tasks.named("assembleDebug").configure { finalizedBy(archiveTask) }
+
+    val betaArchiveDir = rootProject.layout.projectDirectory.dir("../apk_history/beta")
+    val archiveBetaTask = tasks.register<Copy>("archiveBetaApk") {
+        dependsOn("assembleBeta")
+        from(layout.buildDirectory.file("outputs/apk/beta/app-beta.apk"))
+        into(betaArchiveDir)
+        rename { "app-beta-v${vName}(${vCode})-test.apk" }
+    }
+
+    tasks.named("assembleBeta").configure { finalizedBy(archiveBetaTask) }
 }

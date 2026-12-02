@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 允许局域网/手机热点双机离线同步与本地自部署 AI 接口（如 Ollama/LM Studio）使用 HTTP 明文连接 -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,10 +88,17 @@ import com.plankton.one102.domain.Settings
 import com.plankton.one102.domain.WetWeightEntry
 import com.plankton.one102.domain.WetWeightTaxonomy
 import com.plankton.one102.domain.validateDataset
+import com.plankton.one102.domain.ExcelMetadataConfig
+import com.plankton.one102.export.ChartColorPalette
 import com.plankton.one102.export.DocxReportExporter
 import com.plankton.one102.export.ExportLatinOptions
 import com.plankton.one102.export.ExcelExportWorker
 import com.plankton.one102.export.ExcelTemplateExporter
+import com.plankton.one102.export.ProjectBundleZipExporter
+import com.plankton.one102.export.ReportBackgroundExtra
+import com.plankton.one102.export.TemplateReportNarrative
+import com.plankton.one102.export.TemplateWordReportConfig
+import com.plankton.one102.export.WetWeightExportRow
 import com.plankton.one102.export.WorkbookPreview
 import com.plankton.one102.export.buildTaxonomyLatinOverrides
 import com.plankton.one102.export.buildWorkbookPreview
@@ -98,9 +106,12 @@ import com.plankton.one102.export.writeFileToSafAtomic
 import com.plankton.one102.ui.CalcSource
 import com.plankton.one102.ui.MainViewModel
 import com.plankton.one102.ui.PreviewCommand
+import com.plankton.one102.ui.components.ExportReadinessStepper
 import com.plankton.one102.ui.components.GlassBackground
 import com.plankton.one102.ui.components.GlassCard
+import com.plankton.one102.ui.components.IosSegmentedControl
 import com.plankton.one102.ui.components.AiRichText
+import com.plankton.one102.ui.components.TemplateWordReportStudioCard
 import com.plankton.one102.ui.dialogs.WorkbookPreviewDialog
 import com.plankton.one102.ui.dialogs.WorkbookPreviewSummary
 import com.plankton.one102.ui.dialogs.WetWeightQueryDialog
@@ -619,7 +630,7 @@ private fun buildDatasetSummaryText(ds: Dataset): String {
 
     sb.appendLine()
     sb.appendLine("计算公式（纯文本）：")
-    sb.appendLine("密度：density(ind/L) = (n / 1.3) * (Vc / Vo)")
+    sb.appendLine("密度：density(ind/L) = (n / ${ds.countFrameVolumeMl}) * (Vc / Vo)")
     sb.appendLine("生物量：biomass(mg/L) = density * wetWeightMg")
     sb.appendLine("香农指数：H' = -sum(p_i * ln(p_i)), p_i = n_i / N")
     sb.appendLine("均匀度：J = H' / ln(S)")
@@ -782,15 +793,7 @@ fun PreviewScreen(
     val completeness = remember(ds) { calculateCompleteness(ds) }
     val numericStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace)
     val calcState = previewState.calcCheck
-    val reportState = previewState.report
     fun routeLabel(api: ApiConfig, fallback: String): String = api.name.trim().ifBlank { fallback }
-    val reportBusy = reportState.busy
-    val reportProgress = reportState.progress
-    val reportError = reportState.error
-    val reportText1 = reportState.text1
-    val reportText2 = reportState.text2
-    val reportSource1Label = reportState.source1Label.ifBlank { routeLabel(settings.api1, "主服务") }
-    val reportSource2Label = reportState.source2Label.ifBlank { routeLabel(settings.api2, "第二服务") }
     val calcCheckBusy = calcState.busy
     val calcCheckMessage = calcState.message
     val calcCheckError = calcState.error
@@ -798,8 +801,11 @@ fun PreviewScreen(
     val apiCalc2 = calcState.apiCalc2
     val apiCalcWarn1 = calcState.apiWarn1
     val apiCalcWarn2 = calcState.apiWarn2
-    val calcSource1Label = calcState.source1Label.ifBlank { routeLabel(settings.api1, "主服务") }
-    val calcSource2Label = calcState.source2Label.ifBlank { routeLabel(settings.api2, "第二服务") }
+    val calcRoute = remember(settings) { com.plankton.one102.data.api.ApiRouting.resolve(settings, com.plankton.one102.domain.ApiTaskType.CalculationCheck) }
+    val calcPrimaryName = calcRoute.primary?.name?.ifBlank { "主服务" } ?: routeLabel(settings.api1, "主服务")
+    val calcSecondaryConn = (calcRoute.secondary ?: calcRoute.fallback)?.takeIf { it.id != calcRoute.primary?.id }
+    val calcSource1Label = calcState.source1Label.ifBlank { calcPrimaryName }
+    val calcSource2Label = calcState.source2Label.ifBlank { calcSecondaryConn?.name?.ifBlank { "第二服务" } ?: "第二服务" }
     val diffReport1 = calcState.diffReport1
     val diffReport2 = calcState.diffReport2
     var queryTargetId by remember { mutableStateOf<String?>(null) }
@@ -889,6 +895,7 @@ fun PreviewScreen(
     var exportWorkIdTable2 by remember { mutableStateOf<UUID?>(null) }
     var exportWorkIdTable3 by remember { mutableStateOf<UUID?>(null) }
     var exportWorkIdTable4 by remember { mutableStateOf<UUID?>(null) }
+    var exportWorkIdTable5 by remember { mutableStateOf<UUID?>(null) }
     val exportWorkInfo1Flow = remember(exportWorkIdTable1) {
         exportWorkIdTable1?.let { workManager.getWorkInfoByIdFlow(it) } ?: flowOf(null)
     }
@@ -901,19 +908,14 @@ fun PreviewScreen(
     val exportWorkInfo4Flow = remember(exportWorkIdTable4) {
         exportWorkIdTable4?.let { workManager.getWorkInfoByIdFlow(it) } ?: flowOf(null)
     }
+    val exportWorkInfo5Flow = remember(exportWorkIdTable5) {
+        exportWorkIdTable5?.let { workManager.getWorkInfoByIdFlow(it) } ?: flowOf(null)
+    }
     val exportWorkInfo1 by exportWorkInfo1Flow.collectAsStateWithLifecycle(initialValue = null)
     val exportWorkInfo2 by exportWorkInfo2Flow.collectAsStateWithLifecycle(initialValue = null)
-        val exportWorkInfo3 by exportWorkInfo3Flow.collectAsStateWithLifecycle(initialValue = null)
-        val exportWorkInfo4 by exportWorkInfo4Flow.collectAsStateWithLifecycle(initialValue = null)
-
-    // --- AI report ---
-    var report1Expanded by remember { mutableStateOf(false) }
-    var report2Expanded by remember { mutableStateOf(false) }
-
-    var pendingDocxApiTag by remember { mutableStateOf<String?>(null) }
-    var pendingDocxText by remember { mutableStateOf<String?>(null) }
-    var pendingBatchApi1Text by remember { mutableStateOf<String?>(null) }
-    var pendingBatchApi2Text by remember { mutableStateOf<String?>(null) }
+    val exportWorkInfo3 by exportWorkInfo3Flow.collectAsStateWithLifecycle(initialValue = null)
+    val exportWorkInfo4 by exportWorkInfo4Flow.collectAsStateWithLifecycle(initialValue = null)
+    val exportWorkInfo5 by exportWorkInfo5Flow.collectAsStateWithLifecycle(initialValue = null)
 
     // --- AI calc verification ---
     var diffExportBusy by remember { mutableStateOf(false) }
@@ -936,8 +938,6 @@ fun PreviewScreen(
     LaunchedEffect(ds.id) {
         diffDialog = null
         checklistUri = null
-        report1Expanded = false
-        report2Expanded = false
     }
 
     LaunchedEffect(ds.id) {
@@ -967,6 +967,7 @@ fun PreviewScreen(
     var handledWorkIdTable2 by remember { mutableStateOf<UUID?>(null) }
     var handledWorkIdTable3 by remember { mutableStateOf<UUID?>(null) }
     var handledWorkIdTable4 by remember { mutableStateOf<UUID?>(null) }
+    var handledWorkIdTable5 by remember { mutableStateOf<UUID?>(null) }
 
     LaunchedEffect(exportWorkInfo1?.id, exportWorkInfo1?.state) {
         val info = exportWorkInfo1 ?: return@LaunchedEffect
@@ -1084,8 +1085,37 @@ fun PreviewScreen(
         }
     }
 
+    suspend fun loadWetWeightExportRows(): List<WetWeightExportRow> = runCatching {
+        val builtin = wetWeightRepo.getBuiltinEntries()
+        val custom = wetWeightRepo.getCustomEntries()
+        val byName = LinkedHashMap<String, WetWeightExportRow>()
+        for (e in builtin) {
+            byName[e.nameCn] = WetWeightExportRow(e.nameCn, e.nameLatin, e.wetWeightMg, e.taxonomy.group, e.taxonomy.sub, "内置库")
+        }
+        for (e in custom) {
+            byName[e.nameCn] = WetWeightExportRow(e.nameCn, e.nameLatin, e.wetWeightMg, e.taxonomy.group, e.taxonomy.sub, "自定义")
+        }
+        byName.values.toList()
+    }.getOrElse { emptyList() }
+
+    LaunchedEffect(exportWorkInfo5?.id, exportWorkInfo5?.state) {
+        val info = exportWorkInfo5 ?: return@LaunchedEffect
+        if (!info.state.isFinished) return@LaunchedEffect
+        if (handledWorkIdTable5 == info.id) return@LaunchedEffect
+        handledWorkIdTable5 = info.id
+        val error = info.outputData.getString(ExcelExportWorker.KEY_ERROR)
+        message = if (info.state == WorkInfo.State.SUCCEEDED) {
+            "已导出平均湿重表.xlsx"
+        } else if (!error.isNullOrBlank()) {
+            "导出平均湿重表失败：$error"
+        } else {
+            "导出平均湿重表失败：未知错误"
+        }
+    }
+
     fun enqueueExcelExport(table: Int, uri: Uri) {
         val calcJson = buildCalcOverrideJson(selectedCalcOverride())
+        val metaJson = AppJson.encodeToString(ExcelMetadataConfig.serializer(), latestSettings.excelMetadata)
         val data = Data.Builder()
             .putString(ExcelExportWorker.KEY_DATASET_ID, latestDs.id)
             .putString(ExcelExportWorker.KEY_OUTPUT_URI, uri.toString())
@@ -1096,6 +1126,8 @@ fun PreviewScreen(
             .putBoolean(ExcelExportWorker.KEY_LATIN_LVL4, latestSettings.exportLatinLvl4)
             .putBoolean(ExcelExportWorker.KEY_LATIN_LVL5, latestSettings.exportLatinLvl5)
             .putBoolean(ExcelExportWorker.KEY_LATIN_SPECIES, latestSettings.exportLatinSpecies)
+            .putBoolean(ExcelExportWorker.KEY_FORMATTED, latestSettings.exportWithFormatting)
+            .putString(ExcelExportWorker.KEY_METADATA_JSON, metaJson)
         if (!calcJson.isNullOrBlank()) {
             data.putString(ExcelExportWorker.KEY_CALC_OUTPUT_JSON, calcJson)
         }
@@ -1108,6 +1140,7 @@ fun PreviewScreen(
             2 -> exportWorkIdTable2 = request.id
             3 -> exportWorkIdTable3 = request.id
             4 -> exportWorkIdTable4 = request.id
+            5 -> exportWorkIdTable5 = request.id
         }
     }
 
@@ -1118,18 +1151,18 @@ fun PreviewScreen(
         previewData = null
         scope.launch {
             val res = runCatching {
-                // Apache POI serialization and preview parsing can be expensive for a large
-                // dataset. Keeping this off the Compose main dispatcher prevents the dialog
-                // from looking like an opaque frozen sheet on slower devices.
                 withContext(Dispatchers.Default) {
                     val opts = latestSettings.exportLatinOptions()
                     val override = selectedCalcOverride()
+                    val formatted = latestSettings.exportWithFormatting
+                    val meta = latestSettings.excelMetadata
                     val latinNameMap = buildTaxonomyLatinOverrides(taxonomyOverrideRepo.getCustomEntries())
                     val out = when (kind) {
-                        1 -> exporter.exportTable1(latestDs, opts, override, libraryMeta, latinNameMap)
-                        2 -> exporter.exportTable2(latestDs, opts, override, libraryMeta, latinNameMap)
-                        3 -> exporter.exportSimpleCountTable(latestDs, libraryMeta)
-                        4 -> exporter.exportSimpleTable2(latestDs, libraryMeta)
+                        1 -> exporter.exportTable1(latestDs, opts, override, libraryMeta, latinNameMap, formatted = formatted, metadata = meta)
+                        2 -> exporter.exportTable2(latestDs, opts, override, libraryMeta, latinNameMap, formatted = formatted, metadata = meta)
+                        3 -> exporter.exportSimpleCountTable(latestDs, libraryMeta, formatted = formatted, metadata = meta)
+                        4 -> exporter.exportSimpleTable2(latestDs, libraryMeta, formatted = formatted, metadata = meta)
+                        5 -> exporter.exportWetWeightTable(latestDs, loadWetWeightExportRows(), libraryMeta, formatted = formatted, metadata = meta)
                         else -> error("未知预览类型：$kind")
                     }
                     buildWorkbookPreview(out.bytes)
@@ -1184,6 +1217,74 @@ fun PreviewScreen(
         viewModel.createSnapshotNow(latestDs, "导出表2简表")
         enqueueExcelExport(4, uri)
         message = "已开始后台导出（表2简表）"
+    }
+
+    val exportWetWeightLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(MIME_XLSX),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+        viewModel.createSnapshotNow(latestDs, "导出平均湿重表")
+        enqueueExcelExport(5, uri)
+        message = "已开始后台导出（平均湿重表）"
+    }
+
+    val exportBatchTablesDirLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        busy = true
+        message = null
+        scope.launch {
+            val res = runCatching {
+                viewModel.createSnapshotNow(latestDs, "批量导出表格")
+                val parentDoc = treeToDocumentUri(treeUri)
+                val sel = latestSettings.exportTableSelection
+                val formatted = latestSettings.exportWithFormatting
+                val meta = latestSettings.excelMetadata
+                val latinOpts = latestSettings.exportLatinOptions()
+                val override = selectedCalcOverride()
+                val latinNameMap = buildTaxonomyLatinOverrides(taxonomyOverrideRepo.getCustomEntries())
+                val formatSuffix = if (formatted) "" else "-纯数据"
+                var count = 0
+                if (sel.table1) {
+                    val out = exporter.exportTable1(latestDs, latinOpts, override, libraryMeta, latinNameMap, formatted = formatted, metadata = meta)
+                    val doc = createUniqueDocument(contentResolver, parentDoc, MIME_XLSX, defaultXlsxName(latestDs.titlePrefix, "表1$formatSuffix"))
+                    writeBytes(context, doc, out.bytes)
+                    count += 1
+                }
+                if (sel.table2) {
+                    val out = exporter.exportTable2(latestDs, latinOpts, override, libraryMeta, latinNameMap, formatted = formatted, metadata = meta)
+                    val doc = createUniqueDocument(contentResolver, parentDoc, MIME_XLSX, defaultXlsxName(latestDs.titlePrefix, "表2$formatSuffix"))
+                    writeBytes(context, doc, out.bytes)
+                    count += 1
+                }
+                if (sel.simpleTable1) {
+                    val out = exporter.exportSimpleCountTable(latestDs, libraryMeta, formatted = formatted, metadata = meta)
+                    val doc = createUniqueDocument(contentResolver, parentDoc, MIME_XLSX, defaultXlsxName(latestDs.titlePrefix, "表1简表$formatSuffix"))
+                    writeBytes(context, doc, out.bytes)
+                    count += 1
+                }
+                if (sel.simpleTable2) {
+                    val out = exporter.exportSimpleTable2(latestDs, libraryMeta, formatted = formatted, metadata = meta)
+                    val doc = createUniqueDocument(contentResolver, parentDoc, MIME_XLSX, defaultXlsxName(latestDs.titlePrefix, "表2简表$formatSuffix"))
+                    writeBytes(context, doc, out.bytes)
+                    count += 1
+                }
+                if (sel.wetWeight) {
+                    val out = exporter.exportWetWeightTable(latestDs, loadWetWeightExportRows(), libraryMeta, formatted = formatted, metadata = meta)
+                    val doc = createUniqueDocument(contentResolver, parentDoc, MIME_XLSX, defaultXlsxName(latestDs.titlePrefix, "平均湿重表$formatSuffix"))
+                    writeBytes(context, doc, out.bytes)
+                    count += 1
+                }
+                count
+            }
+            message = res.fold(
+                onSuccess = { "已批量导出 $it 份 Excel 表格" },
+                onFailure = { "批量导出失败：${it.message}" },
+            )
+            busy = false
+        }
     }
 
     LaunchedEffect(previewCommand) {
@@ -1263,34 +1364,6 @@ fun PreviewScreen(
         exportCustomMetricsLauncher.launch("${safeFileStem(base)}.csv")
     }
 
-    suspend fun buildReportDocxBytes(apiTag: String, aiText: String): ByteArray = withContext(Dispatchers.Default) {
-        val extra = AiReportExtra(
-            samplingSite = reportState.samplingSite,
-            geoInfo = reportState.geoInfo,
-            climateSeason = reportState.climateSeason,
-            otherInfo = reportState.otherInfo,
-        )
-        val extraText = buildString {
-            appendLine("采样地点：${extra.samplingSite.trim().ifBlank { "（未提供）" }}")
-            appendLine("地理信息：${extra.geoInfo.trim().ifBlank { "（未提供）" }}")
-            appendLine("气候/时节：${extra.climateSeason.trim().ifBlank { "（未提供）" }}")
-            appendLine("其他信息：${extra.otherInfo.trim().ifBlank { "（未提供）" }}")
-        }.trimEnd()
-
-        DocxReportExporter.export(
-            title = "$apiTag 浮游动物初步评价",
-            subtitleLines = listOf(
-                "生成时间：${nowHuman()}",
-                "数据集：${latestDs.titlePrefix.trim().ifBlank { "（未命名）" }}",
-            ),
-            sections = listOf(
-                DocxReportExporter.Section(title = "补充资料", body = extraText),
-                DocxReportExporter.Section(title = "数据摘要", body = buildDatasetSummaryText(latestDs)),
-                DocxReportExporter.Section(title = "AI 初步评价", body = aiText),
-            ),
-        )
-    }
-
     fun runCalcCheck() {
         viewModel.updatePreviewCalcState { it.copy(error = null, message = null) }
         viewModel.startPreviewCalcCheck(latestDs, settings)
@@ -1307,77 +1380,82 @@ fun PreviewScreen(
         exportCalcDiffCsvLauncher.launch("${safeFileStem(base)}.csv")
     }
 
-    fun startAiReport() {
-        report1Expanded = false
-        report2Expanded = false
-        viewModel.updatePreviewReportState { it.copy(error = null) }
-
-        val extra = AiReportExtra(
-            samplingSite = reportState.samplingSite,
-            geoInfo = reportState.geoInfo,
-            climateSeason = reportState.climateSeason,
-            otherInfo = reportState.otherInfo,
+    var zipBusy by remember { mutableStateOf(false) }
+    var latestWordNarrative by remember(ds.id) { mutableStateOf<TemplateReportNarrative?>(null) }
+    var latestWordConfig by remember(ds.id) {
+        mutableStateOf(
+            TemplateWordReportConfig(
+                sectionCode = settings.reportTemplateSectionCode,
+                sectionTitle = settings.reportTemplateSectionTitle,
+                subItemPrefix = settings.reportTemplateSubItemPrefix,
+                tablePrefix = settings.reportTemplateTablePrefix,
+                startTableIndex = settings.reportTemplateStartTableIndex,
+                maxPointsPerTable = settings.reportTemplateMaxPointsPerTable,
+            ),
         )
-        val prompt = buildAiReportPrompt(latestDs, extra)
-        viewModel.startPreviewReport(prompt, settings)
+    }
+    var latestWordExtra by remember(ds.id) { mutableStateOf(ReportBackgroundExtra(samplingSite = ds.titlePrefix)) }
+
+    suspend fun buildProjectZipBytes(): ByteArray = withContext(Dispatchers.Default) {
+        val latinNameMap = buildTaxonomyLatinOverrides(taxonomyOverrideRepo.getCustomEntries())
+        ProjectBundleZipExporter.buildZipBytes(
+            context = context,
+            dataset = latestDs,
+            latinOptions = latestSettings.exportLatinOptions(),
+            libraryMeta = libraryMeta,
+            latinNameMap = latinNameMap,
+            wetWeightRows = loadWetWeightExportRows(),
+            formatted = latestSettings.exportWithFormatting,
+            metadata = latestSettings.excelMetadata,
+            reportConfig = latestWordConfig,
+            narrative = latestWordNarrative,
+            reportExtra = latestWordExtra,
+            chartPalette = ChartColorPalette.Nature,
+        )
     }
 
-    val exportReportDocxLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument(MIME_DOCX),
+    val exportZipBundleLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri ->
-        val apiTag = pendingDocxApiTag
-        val aiText = pendingDocxText
-        pendingDocxApiTag = null
-        pendingDocxText = null
-        if (uri == null || apiTag == null || aiText.isNullOrBlank()) return@rememberLauncherForActivityResult
-
-        viewModel.updatePreviewReportState { it.copy(busy = true, progress = "导出中…") }
+        if (uri == null || zipBusy) return@rememberLauncherForActivityResult
+        zipBusy = true
+        message = "正在打包表1/表2/6类科研图与 Word 报告，请稍候…"
         scope.launch {
             val res = runCatching {
-                val bytes = buildReportDocxBytes(apiTag, aiText)
+                viewModel.createSnapshotNow(latestDs, "打包成果ZIP")
+                val bytes = buildProjectZipBytes()
                 writeBytes(context, uri, bytes)
             }
             message = res.fold(
-                onSuccess = { "已导出：${defaultAiReportName(apiTag)}" },
-                onFailure = { "导出失败：${it.message}" },
+                onSuccess = { "已导出完整项目成果包（.zip）" },
+                onFailure = { "成果包导出失败：${it.message}" },
             )
-            viewModel.updatePreviewReportState { it.copy(busy = false, progress = null) }
+            zipBusy = false
         }
     }
 
-    val exportReportBatchDirLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree(),
-    ) { uri ->
-        val t1 = pendingBatchApi1Text
-        val t2 = pendingBatchApi2Text
-        pendingBatchApi1Text = null
-        pendingBatchApi2Text = null
-        if (uri == null || (t1.isNullOrBlank() && t2.isNullOrBlank())) return@rememberLauncherForActivityResult
-
-        viewModel.updatePreviewReportState { it.copy(busy = true, progress = "导出中…") }
+    fun shareZipBundle() {
+        if (zipBusy) return
+        zipBusy = true
+        message = "正在打包项目成果包以便分享…"
         scope.launch {
             val res = runCatching {
-                val parentDoc = treeToDocumentUri(uri)
-                var exported = 0
-                if (!t1.isNullOrBlank()) {
-                    val outUri = createUniqueDocument(contentResolver, parentDoc, MIME_DOCX, defaultAiReportName("API1"))
-                    val bytes = buildReportDocxBytes("API1", t1)
-                    writeBytes(context, outUri, bytes)
-                    exported += 1
+                viewModel.createSnapshotNow(latestDs, "分享成果ZIP")
+                val bytes = buildProjectZipBytes()
+                val stem = safeFileStem(latestDs.titlePrefix.trim().ifBlank { "浮游动物项目" })
+                val uri = writeToCache(context, "${stem}-成果包.zip", bytes)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                if (!t2.isNullOrBlank()) {
-                    val outUri = createUniqueDocument(contentResolver, parentDoc, MIME_DOCX, defaultAiReportName("API2"))
-                    val bytes = buildReportDocxBytes("API2", t2)
-                    writeBytes(context, outUri, bytes)
-                    exported += 1
-                }
-                exported
+                context.startActivity(Intent.createChooser(intent, "分享项目成果包 ZIP"))
             }
             message = res.fold(
-                onSuccess = { "已导出 $it 份报告（docx）" },
-                onFailure = { "导出失败：${it.message}" },
+                onSuccess = { "已生成项目成果包并打开分享" },
+                onFailure = { "成果包分享失败：${it.message}" },
             )
-            viewModel.updatePreviewReportState { it.copy(busy = false, progress = null) }
+            zipBusy = false
         }
     }
 
@@ -1390,13 +1468,29 @@ fun PreviewScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            var previewTab by rememberSaveable { mutableStateOf(0) } // 0=导出表格, 1=概览体检, 2=Word报告/AI
             Text("预览与导出", style = MaterialTheme.typography.titleLarge)
-            Text(
-                "建议先确保点位、体积、计数与湿重数据完整，再导出表1/表2。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+            ExportReadinessStepper(
+                pointCount = ds.points.size,
+                missingVc = completeness.missingVc,
+                speciesCount = ds.species.size,
+                missingWetWeight = completeness.missingWetWeight,
+                missingTaxonomy = completeness.missingTaxonomy,
+                completenessScore = completeness.score,
+            )
+            IosSegmentedControl(
+                options = listOf("导出表格", "概览体检", if (settings.aiUiHidden) "Word 报告" else "Word 报告 & AI"),
+                selectedIndex = previewTab.coerceIn(0, 2),
+                onSelected = { previewTab = it },
             )
 
+            if (message != null) {
+                GlassCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(message.orEmpty(), modifier = Modifier.padding(12.dp))
+                }
+            }
+
+        if (previewTab == 1) {
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("结果可视化", style = MaterialTheme.typography.titleMedium)
@@ -1408,178 +1502,22 @@ fun PreviewScreen(
                 Button(onClick = onOpenCharts, modifier = Modifier.fillMaxWidth()) { Text("打开图表") }
             }
         }
-
-        if (message != null) {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Text(message.orEmpty(), modifier = Modifier.padding(12.dp))
-            }
         }
 
-        if (!settings.aiUiHidden) {
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("结果分析报告（AI）", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "可补充采样背景信息，然后按 API 中心路由生成“浮游动物初步评价”报告，并导出为 docx 文档。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                    )
-
-                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = reportState.useApi1,
-                            onCheckedChange = { v -> viewModel.updatePreviewReportState { it.copy(useApi1 = v) } },
-                            enabled = !reportBusy,
-                        )
-                        Text("使用 $reportSource1Label", modifier = Modifier.weight(1f))
-                        Checkbox(
-                            checked = reportState.useApi2,
-                            onCheckedChange = { v -> viewModel.updatePreviewReportState { it.copy(useApi2 = v) } },
-                            enabled = !reportBusy,
-                        )
-                        Text("使用 $reportSource2Label")
-                    }
-
-                    OutlinedTextField(
-                        value = reportState.samplingSite,
-                        onValueChange = { v -> viewModel.updatePreviewReportState { it.copy(samplingSite = v) } },
-                        enabled = !reportBusy,
-                        label = { Text("采样地点（可选）") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = reportState.geoInfo,
-                        onValueChange = { v -> viewModel.updatePreviewReportState { it.copy(geoInfo = v) } },
-                        enabled = !reportBusy,
-                        label = { Text("地理信息（可选）") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = reportState.climateSeason,
-                        onValueChange = { v -> viewModel.updatePreviewReportState { it.copy(climateSeason = v) } },
-                        enabled = !reportBusy,
-                        label = { Text("气候/时节（可选）") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = reportState.otherInfo,
-                        onValueChange = { v -> viewModel.updatePreviewReportState { it.copy(otherInfo = v) } },
-                        enabled = !reportBusy,
-                        label = { Text("其他补充资料（可选，多行）") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 3,
-                    )
-
-                    Button(
-                        onClick = ::startAiReport,
-                        enabled = !reportBusy,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("生成报告") }
-
-                    if (reportBusy) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-                    if (reportProgress != null) {
-                        Text(reportProgress.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (reportError != null) {
-                        Text(
-                            reportError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-
-                    OutlinedButton(
-                        enabled = reportBusy || !reportText1.isNullOrBlank() || !reportText2.isNullOrBlank() || reportError != null,
-                        onClick = {
-                            report1Expanded = false
-                            report2Expanded = false
-                            viewModel.clearPreviewReportResults()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("清除回复") }
-
-                    val canBatch = !reportText1.isNullOrBlank() && !reportText2.isNullOrBlank()
-                    if (canBatch) {
-                        OutlinedButton(
-                            enabled = !reportBusy,
-                            onClick = {
-                                pendingBatchApi1Text = reportText1
-                                pendingBatchApi2Text = reportText2
-                                exportReportBatchDirLauncher.launch(null)
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("一键导出两个报告（选择目录）") }
-                    }
-                }
-            }
-
-            if (!reportText1.isNullOrBlank()) {
-                GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("$reportSource1Label 报告", style = MaterialTheme.typography.titleSmall)
-                        SelectionContainer {
-                            Text(
-                                reportText1.orEmpty(),
-                                maxLines = if (report1Expanded) Int.MAX_VALUE else 16,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedButton(
-                                onClick = { report1Expanded = !report1Expanded },
-                                enabled = !reportBusy,
-                                modifier = Modifier.weight(1f),
-                            ) { Text(if (report1Expanded) "收起" else "展开") }
-                            Button(
-                                onClick = {
-                                    pendingDocxApiTag = "API1"
-                                    pendingDocxText = reportText1
-                                    exportReportDocxLauncher.launch(defaultAiReportName("API1"))
-                                },
-                                enabled = !reportBusy,
-                                modifier = Modifier.weight(1f),
-                            ) { Text("导出 docx") }
-                        }
-                    }
-                }
-            }
-
-            if (!reportText2.isNullOrBlank()) {
-                GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("$reportSource2Label 报告", style = MaterialTheme.typography.titleSmall)
-                        SelectionContainer {
-                            Text(
-                                reportText2.orEmpty(),
-                                maxLines = if (report2Expanded) Int.MAX_VALUE else 16,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedButton(
-                                onClick = { report2Expanded = !report2Expanded },
-                                enabled = !reportBusy,
-                                modifier = Modifier.weight(1f),
-                            ) { Text(if (report2Expanded) "收起" else "展开") }
-                            Button(
-                                onClick = {
-                                    pendingDocxApiTag = "API2"
-                                    pendingDocxText = reportText2
-                                    exportReportDocxLauncher.launch(defaultAiReportName("API2"))
-                                },
-                                enabled = !reportBusy,
-                                modifier = Modifier.weight(1f),
-                            ) { Text("导出 docx") }
-                        }
-                    }
-                }
-            }
+        if (previewTab == 2) {
+            TemplateWordReportStudioCard(
+                dataset = ds,
+                settings = settings,
+                onUpdateSettings = { viewModel.saveSettings(it) },
+                onNarrativeReady = { narrative, cfg, extra ->
+                    latestWordNarrative = narrative
+                    latestWordConfig = cfg
+                    latestWordExtra = extra
+                },
+            )
         }
 
+        if (previewTab == 1) {
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("采样点汇总", style = MaterialTheme.typography.titleMedium)
@@ -1857,7 +1795,9 @@ fun PreviewScreen(
             }
         }
 
-        if (!settings.aiUiHidden) {
+        }
+
+        if (previewTab == 2 && !settings.aiUiHidden) {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 val mismatch = (diffReport1?.mismatchCount ?: 0) > 0 || (diffReport2?.mismatchCount ?: 0) > 0
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1868,6 +1808,17 @@ fun PreviewScreen(
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
 
+                    LaunchedEffect(calcSecondaryConn?.id) {
+                        if (calcSecondaryConn == null && calcState.useApi2) {
+                            viewModel.updatePreviewCalcState { it.copy(useApi2 = false) }
+                        }
+                    }
+                    Text(
+                        if (calcSecondaryConn == null) "当前核对路由：单服务（$calcPrimaryName）。如需双 API 交叉核对，请在「设置 → API 中心 → 任务路由」为“计算核对”开启双 API。"
+                        else "当前核对路由：$calcPrimaryName + ${calcSecondaryConn.name.ifBlank { "第二服务" }}（可在下方勾选本次参与核对的服务）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
@@ -1876,12 +1827,14 @@ fun PreviewScreen(
                             )
                             Text(calcSource1Label, style = MaterialTheme.typography.bodySmall)
                         }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(
-                                checked = calcState.useApi2,
-                                onCheckedChange = { v -> viewModel.updatePreviewCalcState { it.copy(useApi2 = v) } },
-                            )
-                            Text(calcSource2Label, style = MaterialTheme.typography.bodySmall)
+                        if (calcSecondaryConn != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = calcState.useApi2,
+                                    onCheckedChange = { v -> viewModel.updatePreviewCalcState { it.copy(useApi2 = v) } },
+                                )
+                                Text(calcSource2Label, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
 
@@ -1994,13 +1947,52 @@ fun PreviewScreen(
             }
         }
 
+        if (previewTab == 0) {
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("一键项目成果包（ZIP）", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "一次打包：表1/表2/平均湿重 Excel + 6 类高清 PNG/真矢量 SVG 科研图表 + 严格对齐模板的 Word 调查报告（.docx）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        enabled = !zipBusy && !busy,
+                        onClick = {
+                            val stem = safeFileStem(ds.titlePrefix.trim().ifBlank { "浮游动物项目" })
+                            exportZipBundleLauncher.launch("${stem}-成果包.zip")
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(if (zipBusy) "打包中…" else "保存成果包 ZIP") }
+                    OutlinedButton(
+                        enabled = !zipBusy && !busy,
+                        onClick = ::shareZipBundle,
+                        modifier = Modifier.weight(1f),
+                    ) { Text("直接分享 ZIP") }
+                }
+            }
+        }
+
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("导出 Excel", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "模板驱动导出（严格复刻表格样式），并提供表1/表2与简表导出与分享。",
+                    "支持表1/表2/简表与平均湿重导出，可自由开关各表格、切换带格式/纯数据模式，并支持元数据清理与自定义属性写入。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                )
+
+                ExportFormatAndTableSelectionCard(
+                    settings = settings,
+                    busy = busy,
+                    onUpdateSettings = { viewModel.saveSettings(it) },
+                    onBatchExportSelected = { exportBatchTablesDirLauncher.launch(null) },
+                )
+
+                ExcelMetadataSettingsCard(
+                    settings = settings,
+                    onUpdateSettings = { viewModel.saveSettings(it) },
                 )
                 if (!lastExportUri.isNullOrBlank()) {
                     Text(
@@ -2067,6 +2059,15 @@ fun PreviewScreen(
                     }
                 }
 
+                if (settings.exportTableSelection.enabledCount() == 0) {
+                    Text(
+                        "当前未开启任何导出表格，请在上方“导出表格开关”中勾选需要导出的表格。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                }
+
+                if (settings.exportTableSelection.table1) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val export1State = exportWorkInfo1?.state
@@ -2078,7 +2079,8 @@ fun PreviewScreen(
                         Button(
                             enabled = !busy && !export1Running,
                             onClick = {
-                                val name = defaultXlsxName(ds.titlePrefix, "表1")
+                                val suffix = if (settings.exportWithFormatting) "表1" else "表1-纯数据"
+                                val name = defaultXlsxName(ds.titlePrefix, suffix)
                                 exportTable1Launcher.launch(name)
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -2117,8 +2119,11 @@ fun PreviewScreen(
                                                 selectedCalcOverride(),
                                                 libraryMeta,
                                                 latinNameMap,
+                                                formatted = latestSettings.exportWithFormatting,
+                                                metadata = latestSettings.excelMetadata,
                                             )
-                                            val filename = defaultXlsxName(ds.titlePrefix, "表1")
+                                            val suffix = if (latestSettings.exportWithFormatting) "表1" else "表1-纯数据"
+                                            val filename = defaultXlsxName(ds.titlePrefix, suffix)
                                             val uri = writeToCache(context, filename, out.bytes)
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = out.mime
@@ -2142,7 +2147,9 @@ fun PreviewScreen(
                         }
                     }
                 }
+                }
 
+                if (settings.exportTableSelection.table2) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val export2State = exportWorkInfo2?.state
@@ -2154,7 +2161,8 @@ fun PreviewScreen(
                         Button(
                             enabled = !busy && !export2Running,
                             onClick = {
-                                val name = defaultXlsxName(ds.titlePrefix, "表2")
+                                val suffix = if (settings.exportWithFormatting) "表2" else "表2-纯数据"
+                                val name = defaultXlsxName(ds.titlePrefix, suffix)
                                 exportTable2Launcher.launch(name)
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -2193,8 +2201,11 @@ fun PreviewScreen(
                                                 selectedCalcOverride(),
                                                 libraryMeta,
                                                 latinNameMap,
+                                                formatted = latestSettings.exportWithFormatting,
+                                                metadata = latestSettings.excelMetadata,
                                             )
-                                            val filename = defaultXlsxName(ds.titlePrefix, "表2")
+                                            val suffix = if (latestSettings.exportWithFormatting) "表2" else "表2-纯数据"
+                                            val filename = defaultXlsxName(ds.titlePrefix, suffix)
                                             val uri = writeToCache(context, filename, out.bytes)
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = out.mime
@@ -2218,7 +2229,9 @@ fun PreviewScreen(
                         }
                     }
                 }
+                }
 
+                if (settings.exportTableSelection.simpleTable1) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val export3State = exportWorkInfo3?.state
@@ -2230,7 +2243,8 @@ fun PreviewScreen(
                         Button(
                             enabled = !busy && !export3Running,
                             onClick = {
-                                val name = defaultXlsxName(ds.titlePrefix, "表1简表")
+                                val suffix = if (settings.exportWithFormatting) "表1简表" else "表1简表-纯数据"
+                                val name = defaultXlsxName(ds.titlePrefix, suffix)
                                 exportSimpleTable1Launcher.launch(name)
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -2262,8 +2276,14 @@ fun PreviewScreen(
                                     scope.launch {
                                         val res = runCatching {
                                             viewModel.createSnapshotNow(latestDs, "分享表1简表")
-                                            val out = exporter.exportSimpleCountTable(latestDs, libraryMeta)
-                                            val filename = defaultXlsxName(ds.titlePrefix, "表1简表")
+                                            val out = exporter.exportSimpleCountTable(
+                                                latestDs,
+                                                libraryMeta,
+                                                formatted = latestSettings.exportWithFormatting,
+                                                metadata = latestSettings.excelMetadata,
+                                            )
+                                            val suffix = if (latestSettings.exportWithFormatting) "表1简表" else "表1简表-纯数据"
+                                            val filename = defaultXlsxName(ds.titlePrefix, suffix)
                                             val uri = writeToCache(context, filename, out.bytes)
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = out.mime
@@ -2287,7 +2307,9 @@ fun PreviewScreen(
                         }
                     }
                 }
+                }
 
+                if (settings.exportTableSelection.simpleTable2) {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         val export4State = exportWorkInfo4?.state
@@ -2299,7 +2321,8 @@ fun PreviewScreen(
                         Button(
                             enabled = !busy && !export4Running,
                             onClick = {
-                                val name = defaultXlsxName(ds.titlePrefix, "表2简表")
+                                val suffix = if (settings.exportWithFormatting) "表2简表" else "表2简表-纯数据"
+                                val name = defaultXlsxName(ds.titlePrefix, suffix)
                                 exportSimpleTable2Launcher.launch(name)
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -2331,8 +2354,14 @@ fun PreviewScreen(
                                     scope.launch {
                                         val res = runCatching {
                                             viewModel.createSnapshotNow(latestDs, "分享表2简表")
-                                            val out = exporter.exportSimpleTable2(latestDs, libraryMeta)
-                                            val filename = defaultXlsxName(ds.titlePrefix, "表2简表")
+                                            val out = exporter.exportSimpleTable2(
+                                                latestDs,
+                                                libraryMeta,
+                                                formatted = latestSettings.exportWithFormatting,
+                                                metadata = latestSettings.excelMetadata,
+                                            )
+                                            val suffix = if (latestSettings.exportWithFormatting) "表2简表" else "表2简表-纯数据"
+                                            val filename = defaultXlsxName(ds.titlePrefix, suffix)
                                             val uri = writeToCache(context, filename, out.bytes)
                                             val intent = Intent(Intent.ACTION_SEND).apply {
                                                 type = out.mime
@@ -2353,6 +2382,81 @@ fun PreviewScreen(
                                 },
                                 modifier = Modifier.weight(1f),
                             ) { Text("分享表2简表") }
+                        }
+                    }
+                }
+                }
+
+                if (settings.exportTableSelection.wetWeight) {
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val export5State = exportWorkInfo5?.state
+                            val export5Running = export5State == WorkInfo.State.RUNNING || export5State == WorkInfo.State.ENQUEUED
+                            val export5Progress = exportWorkInfo5?.progress?.getString(ExcelExportWorker.KEY_PROGRESS)
+                            val export5Error = exportWorkInfo5?.outputData?.getString(ExcelExportWorker.KEY_ERROR)
+
+                            Text("平均湿重表.xlsx（当前数据集 + 湿重库参考）", style = MaterialTheme.typography.titleSmall)
+                            Button(
+                                enabled = !busy && !export5Running,
+                                onClick = {
+                                    val suffix = if (settings.exportWithFormatting) "平均湿重表" else "平均湿重表-纯数据"
+                                    exportWetWeightLauncher.launch(defaultXlsxName(ds.titlePrefix, suffix))
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (export5Running) {
+                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.padding(end = 8.dp))
+                                    Text(export5Progress ?: "后台导出中…")
+                                } else if (busy) {
+                                    CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.padding(end = 8.dp))
+                                    Text("处理中…")
+                                } else {
+                                    Text("导出平均湿重表.xlsx")
+                                }
+                            }
+                            if (export5State == WorkInfo.State.FAILED && !export5Error.isNullOrBlank()) {
+                                Text("导出失败：$export5Error", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    enabled = !busy && !previewLoading,
+                                    onClick = { startPreview(5) },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text("预览湿重表") }
+                                Button(
+                                    enabled = !busy && !previewLoading,
+                                    onClick = {
+                                        busy = true
+                                        message = null
+                                        scope.launch {
+                                            val res = runCatching {
+                                                viewModel.createSnapshotNow(latestDs, "分享平均湿重表")
+                                                val out = exporter.exportWetWeightTable(
+                                                    latestDs,
+                                                    loadWetWeightExportRows(),
+                                                    libraryMeta,
+                                                    formatted = latestSettings.exportWithFormatting,
+                                                    metadata = latestSettings.excelMetadata,
+                                                )
+                                                val filename = defaultXlsxName(ds.titlePrefix, "平均湿重表")
+                                                val uri = writeToCache(context, filename, out.bytes)
+                                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = out.mime
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(Intent.createChooser(intent, "分享平均湿重表.xlsx"))
+                                            }
+                                            message = res.fold(
+                                                onSuccess = { "已生成分享文件（平均湿重表.xlsx）" },
+                                                onFailure = { "分享失败：${it.message}" },
+                                            )
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text("分享湿重表") }
+                            }
                         }
                     }
                 }
@@ -2498,6 +2602,8 @@ fun PreviewScreen(
             }
         }
 
+        }
+
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -2544,6 +2650,7 @@ fun PreviewScreen(
             2 -> "预览：表2.xlsx"
             3 -> "预览：表1简表.xlsx"
             4 -> "预览：表2简表.xlsx"
+            5 -> "预览：平均湿重表.xlsx"
             else -> "预览：Excel"
         }
         WorkbookPreviewDialog(

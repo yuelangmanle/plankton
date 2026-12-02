@@ -217,13 +217,20 @@ fun AssistantScreen(
         if (err == lastAiError) return@LaunchedEffect
         lastAiError = err
         if (!settings.aiAssistantEnabled) return@LaunchedEffect
-        if (!hasApi(settings.api1) && !hasApi(settings.api2)) return@LaunchedEffect
+        val plan = ApiRouting.resolve(settings, ApiTaskType.Chat)
+        if (!plan.hasPrimary) return@LaunchedEffect
         if (assistantState.apiCheckBusy) return@LaunchedEffect
         aiNotice = "API 检测中…"
         viewModel.updateAssistantApiCheckBusy(true)
         val (h1, h2) = viewModel.checkApis(settings)
         viewModel.updateAssistantApiCheckBusy(false)
-        aiNotice = "API1：${h1.message}；API2：${h2.message}"
+        val primaryName = plan.primary?.name?.ifBlank { "主服务" } ?: "主服务"
+        val secondaryConn = (plan.secondary ?: plan.fallback)?.takeIf { it.id != plan.primary?.id }
+        aiNotice = if (secondaryConn == null) {
+            "$primaryName：${h1.message}"
+        } else {
+            "$primaryName：${h1.message}；${secondaryConn.name.ifBlank { "备用服务" }}：${h2.message}"
+        }
     }
 
     data class AiApiChoice(
@@ -232,16 +239,12 @@ fun AssistantScreen(
         val useDual: Boolean,
     )
 
-    fun resolveAiChoice(
-        h1: ApiHealthState? = api1HealthState,
-        h2: ApiHealthState? = api2HealthState,
-    ): AiApiChoice {
+    fun resolveAiChoice(): AiApiChoice {
         val plan = ApiRouting.resolve(settings, ApiTaskType.Chat)
         val primary = plan.primary?.toConfig() ?: settings.api1
-        val secondary = (plan.secondary ?: plan.fallback)?.toConfig() ?: settings.api2
-        val primaryReady = (h1?.ok == true && h1.matches(primary)) || (h2?.ok == true && h2.matches(primary))
-        val secondaryReady = (h1?.ok == true && h1.matches(secondary)) || (h2?.ok == true && h2.matches(secondary))
-        val useDual = plan.mode == ApiRouteMode.Dual && primaryReady && secondaryReady
+        val secondaryConn = (plan.secondary ?: plan.fallback)?.takeIf { it.id != plan.primary?.id }
+        val secondary = secondaryConn?.toConfig() ?: ApiConfig()
+        val useDual = plan.mode == ApiRouteMode.Dual && secondaryConn != null && hasApi(primary) && hasApi(secondary)
         return AiApiChoice(primary = primary, secondary = secondary, useDual = useDual)
     }
 
@@ -702,8 +705,17 @@ fun AssistantScreen(
                     }
 
                     val chatRoute = ApiRouting.resolve(settings, ApiTaskType.Chat)
+                    val chatPrimaryName = chatRoute.primary?.name?.ifBlank { "主服务" } ?: "未配置"
+                    val chatSecondaryConn = (chatRoute.secondary ?: chatRoute.fallback)?.takeIf { it.id != chatRoute.primary?.id }
+                    val routeSummary = when {
+                        chatRoute.mode == ApiRouteMode.Dual && chatSecondaryConn != null ->
+                            "双 API 核对（$chatPrimaryName + ${chatSecondaryConn.name.ifBlank { "第二服务" }}）"
+                        chatRoute.mode == ApiRouteMode.Automatic && chatSecondaryConn != null ->
+                            "主备自动切换（主 $chatPrimaryName / 备 ${chatSecondaryConn.name.ifBlank { "备用服务" }}）"
+                        else -> "单服务（$chatPrimaryName）"
+                    }
                     Text(
-                        "当前问答策略：${chatRoute.mode.label()}。双 API 仅在 API 中心为明确任务启用，并会显示实际来源。",
+                        "当前问答路由：$routeSummary。单/双 API 统一在「设置 → API 中心 → 任务路由」配置。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -723,12 +735,17 @@ fun AssistantScreen(
                             CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.padding(end = 8.dp))
                             Text("检测中…")
                         } else {
-                            Text("检测 API")
+                            Text("检测当前路由 API")
                         }
                     }
 
+                    val healthLine = if (chatSecondaryConn == null) {
+                        "$chatPrimaryName：${api1HealthState?.message ?: "未检测"}"
+                    } else {
+                        "$chatPrimaryName：${api1HealthState?.message ?: "未检测"}；${chatSecondaryConn.name.ifBlank { "备用服务" }}：${api2HealthState?.message ?: "未检测"}"
+                    }
                     Text(
-                        "API1：${api1Health?.message ?: "未检测"}；API2：${api2Health?.message ?: "未检测"}",
+                        healthLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
@@ -1034,20 +1051,25 @@ fun AssistantScreen(
                                         aiNotice = "请先在设置中开启 AI 功能。"
                                         return@block
                                     }
-                                    if (!hasApi(settings.api1) && !hasApi(settings.api2)) {
-                                        aiNotice = "请先配置 API1 或 API2。"
+                                    val choice = resolveAiChoice()
+                                    if (!hasApi(choice.primary)) {
+                                        aiNotice = "请先在「设置 → API 中心」配置可用的问答服务与模型。"
                                         return@block
                                     }
                                     aiNotice = null
-                                    val ctx = buildAssistantContextWithDocs(
-                                        context = context,
-                                        dataset = ds,
-                                        issues = issues,
-                                        taxonomyRepo = taxonomyRepo,
-                                        taxonomyOverrideRepo = taxonomyOverrideRepo,
-                                        wetWeightRepo = wetWeightRepo,
-                                        aliasRepo = aliasRepo,
-                                    )
+                                    val ctx = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            buildAssistantContextWithDocs(
+                                                context = context,
+                                                dataset = ds,
+                                                issues = issues,
+                                                taxonomyRepo = taxonomyRepo,
+                                                taxonomyOverrideRepo = taxonomyOverrideRepo,
+                                                wetWeightRepo = wetWeightRepo,
+                                                aliasRepo = aliasRepo,
+                                            )
+                                        }.getOrElse { "数据集：${ds.titlePrefix.ifBlank { "未命名" }}（点位 ${ds.points.size}，物种 ${ds.species.size}）" }
+                                    }
                                     val traceSnippet = if (includeTrace && trace.isNotBlank()) clipTrace(trace) else ""
                                     val prompt = buildString {
                                         appendLine(ctx)
@@ -1059,7 +1081,6 @@ fun AssistantScreen(
                                         appendLine()
                                         appendLine("【用户问题】$q")
                                     }
-                                    val choice = resolveAiChoice(api1HealthState, api2HealthState)
                                     viewModel.startAssistantAiTask(
                                         prompt = prompt,
                                         api1 = choice.primary,
@@ -1087,20 +1108,25 @@ fun AssistantScreen(
                                         aiNotice = "请先在设置中开启 AI 功能。"
                                         return@block
                                     }
-                                    if (!hasApi(settings.api1) && !hasApi(settings.api2)) {
-                                        aiNotice = "请先配置 API1 或 API2。"
+                                    val choice = resolveAiChoice()
+                                    if (!hasApi(choice.primary)) {
+                                        aiNotice = "请先在「设置 → API 中心」配置可用的问答服务与模型。"
                                         return@block
                                     }
                                     aiNotice = null
-                                    val ctx = buildAssistantContextWithDocs(
-                                        context = context,
-                                        dataset = ds,
-                                        issues = issues,
-                                        taxonomyRepo = taxonomyRepo,
-                                        taxonomyOverrideRepo = taxonomyOverrideRepo,
-                                        wetWeightRepo = wetWeightRepo,
-                                        aliasRepo = aliasRepo,
-                                    )
+                                    val ctx = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            buildAssistantContextWithDocs(
+                                                context = context,
+                                                dataset = ds,
+                                                issues = issues,
+                                                taxonomyRepo = taxonomyRepo,
+                                                taxonomyOverrideRepo = taxonomyOverrideRepo,
+                                                wetWeightRepo = wetWeightRepo,
+                                                aliasRepo = aliasRepo,
+                                            )
+                                        }.getOrElse { "数据集：${ds.titlePrefix.ifBlank { "未命名" }}（点位 ${ds.points.size}，物种 ${ds.species.size}）" }
+                                    }
                                     val traceSnippet = if (includeTrace && trace.isNotBlank()) clipTrace(trace, maxChars = 4000) else ""
                                     val prompt = buildString {
                                         appendLine(ctx)
@@ -1115,7 +1141,6 @@ fun AssistantScreen(
                                         appendLine("2) 这些问题可能造成的影响（会影响哪些指标/导出表）；")
                                         appendLine("3) 我应如何逐步核对（按操作步骤列出）。")
                                     }
-                                    val choice = resolveAiChoice(api1HealthState, api2HealthState)
                                     viewModel.startAssistantAiTask(
                                         prompt = prompt,
                                         api1 = choice.primary,
@@ -1151,10 +1176,7 @@ fun AssistantScreen(
                     if (!settings.aiAssistantEnabled) {
                         Text("提示：启用 AI 辅助后可使用此功能。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
                     } else if (!canUseAiNow()) {
-                        Text("提示：API 未通过检测或未配置完整，询问/分析会直接调用，失败后自动检测。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
-                    } else if (settings.aiUseDualApi && !(api1Ok && api2Ok)) {
-                        val only = if (api1Ok) "API1" else "API2"
-                        Text("提示：仅 $only 可用，已自动使用单 API。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+                        Text("提示：请先在「设置 → API 中心」配置问答主服务与模型。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
                     }
 
                     if (lastError != null) {

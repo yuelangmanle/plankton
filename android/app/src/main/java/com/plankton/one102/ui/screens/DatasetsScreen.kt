@@ -44,7 +44,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.plankton.one102.PlanktonApplication
 import com.plankton.one102.data.repo.BackupExportOptions
+import com.plankton.one102.importer.SmartImportResult
 import com.plankton.one102.data.repo.BackupImportOptions
 import com.plankton.one102.data.repo.BackupSummary
 import com.plankton.one102.domain.Dataset
@@ -52,8 +54,17 @@ import com.plankton.one102.domain.DatasetSummary
 import com.plankton.one102.domain.Point
 import com.plankton.one102.domain.Species
 import com.plankton.one102.domain.calcDataset
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.foundation.text.selection.SelectionContainer
+import com.plankton.one102.data.api.runDatasetCompareInterpretation
+import com.plankton.one102.export.ImportTemplateExporter
+import com.plankton.one102.importer.cleanAndImportDatasetWithAi
 import com.plankton.one102.importer.importDatasetFromTable1Excel
 import com.plankton.one102.importer.importDatasetFromSimpleTableExcel
+import com.plankton.one102.importer.importDatasetSmart
 import com.plankton.one102.ui.MainViewModel
 import com.plankton.one102.ui.components.GlassBackground
 import com.plankton.one102.ui.components.GlassCard
@@ -69,7 +80,11 @@ private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spr
 private enum class CompareTarget { A, B }
 
 @Composable
-fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
+fun DatasetsScreen(
+    viewModel: MainViewModel,
+    padding: PaddingValues,
+    onOpenSync: () -> Unit = {},
+) {
     val context = LocalContext.current
     val contentResolver: ContentResolver = context.contentResolver
 
@@ -83,13 +98,20 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
     val dialogColor = MaterialTheme.colorScheme.surface
     val dialogShape = RoundedCornerShape(24.dp)
 
+    val app = context.applicationContext as PlanktonApplication
+    var pendingImportPreview by remember { mutableStateOf<SmartImportResult?>(null) }
+    var pendingImportTitle by remember { mutableStateOf("") }
+    var pendingImportSourceUri by remember { mutableStateOf<Uri?>(null) }
     var renameTarget by remember { mutableStateOf<DatasetSummary?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<DatasetSummary?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    var lastFailedImportUri by remember { mutableStateOf<Uri?>(null) }
     var shareBusy by remember { mutableStateOf(false) }
     var datasetPackPickerOpen by remember { mutableStateOf(false) }
     var selectedPackDatasetIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var excelImportBusy by remember { mutableStateOf(false) }
+    var aiCleanBusy by remember { mutableStateOf(false) }
 
     var exportDialogOpen by remember { mutableStateOf(false) }
     var exportEncrypt by remember { mutableStateOf(false) }
@@ -110,6 +132,9 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
     var compareAId by remember { mutableStateOf<String?>(current?.id) }
     var compareBId by remember { mutableStateOf<String?>(null) }
     var comparePicker by remember { mutableStateOf<CompareTarget?>(null) }
+    var compareAiBusy by remember { mutableStateOf(false) }
+    var compareAiText by remember { mutableStateOf<String?>(null) }
+    var compareAiError by remember { mutableStateOf<String?>(null) }
     var snapshotsExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(datasetSummaries, current?.id) {
@@ -146,6 +171,119 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
             importSummary = res.getOrNull()
             importError = res.exceptionOrNull()?.message
             importLoading = false
+        }
+    }
+
+    fun runAiCleanImport(uri: Uri) {
+        if (aiCleanBusy || excelImportBusy) return
+        aiCleanBusy = true
+        message = "正在调用云端 AI 清洗并解析文件（48K 上下文 / 16K 输出），请稍候…"
+        scope.launch {
+            val res = runCatching {
+                val imported = cleanAndImportDatasetWithAi(
+                    contentResolver = contentResolver,
+                    uri = uri,
+                    settings = settings,
+                )
+                enrichImportedDatasetWithLocalLibraries(app, imported)
+            }
+            res.fold(
+                onSuccess = { r ->
+                    lastFailedImportUri = null
+                    pendingImportSourceUri = uri
+                    pendingImportTitle = r.dataset.titlePrefix
+                    pendingImportPreview = r
+                    message = null
+                },
+                onFailure = { message = "AI 云端清洗失败：${it.message ?: it.toString()}" },
+            )
+            aiCleanBusy = false
+        }
+    }
+
+    val importSmartLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (excelImportBusy || aiCleanBusy) return@rememberLauncherForActivityResult
+        excelImportBusy = true
+        lastFailedImportUri = null
+        message = null
+        scope.launch {
+            val res = runCatching {
+                val imported = importDatasetSmart(contentResolver, uri, defaultVOrigL = settings.defaultVOrigL)
+                enrichImportedDatasetWithLocalLibraries(app, imported)
+            }
+            res.fold(
+                onSuccess = { r ->
+                    pendingImportSourceUri = uri
+                    pendingImportTitle = r.dataset.titlePrefix
+                    pendingImportPreview = r
+                },
+                onFailure = {
+                    lastFailedImportUri = uri
+                    message = "本地智能导入未能识别该文件：${it.message ?: it.toString()}\n如果文件结构极不规范，可点击下方按钮交给云端 AI 清洗导入。"
+                },
+            )
+            excelImportBusy = false
+        }
+    }
+
+    val importAiCleanLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runAiCleanImport(uri)
+    }
+
+    val exportExcelTemplateLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(MIME_XLSX),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = runCatching {
+                val bytes = ImportTemplateExporter.buildExcelTemplateBytes()
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: error("无法写入目标文件")
+            }
+            message = res.fold(
+                onSuccess = { "已导出兼容 Excel 导入模板（含宽表、长表与填写说明）" },
+                onFailure = { "导出模板失败：${it.message}" },
+            )
+        }
+    }
+
+    val exportCsvTemplateLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = runCatching {
+                val bytes = ImportTemplateExporter.buildCsvTemplateBytes()
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: error("无法写入目标文件")
+            }
+            message = res.fold(
+                onSuccess = { "已导出兼容 CSV 导入模板（UTF-8 BOM）" },
+                onFailure = { "导出模板失败：${it.message}" },
+            )
+        }
+    }
+
+    val exportTxtTemplateLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = runCatching {
+                val bytes = ImportTemplateExporter.buildTxtTemplateBytes()
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: error("无法写入目标文件")
+            }
+            message = res.fold(
+                onSuccess = { "已导出兼容 TXT 导入模板（含表格与点位分段示例）" },
+                onFailure = { "导出模板失败：${it.message}" },
+            )
         }
     }
 
@@ -252,6 +390,23 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
         ) {
             Text("历史数据集", style = MaterialTheme.typography.titleLarge)
 
+            current?.let { curDs ->
+                val activeSp = curDs.species.filter { sp -> sp.countsByPointId.values.any { it > 0 } }
+                val missVc = curDs.points.count { p -> (p.vConcMl ?: 0.0) <= 0.0 }
+                val missWet = activeSp.count { it.avgWetWeightMg == null }
+                val missTax = activeSp.count { it.taxonomy.lvl1.isBlank() }
+                val totalChecks = curDs.points.size + activeSp.size * 2
+                val score = if (totalChecks <= 0) 100 else (((totalChecks - missVc - missWet - missTax).coerceAtLeast(0)) * 100 / totalChecks)
+                com.plankton.one102.ui.components.ExportReadinessStepper(
+                    pointCount = curDs.points.size,
+                    missingVc = missVc,
+                    speciesCount = curDs.species.size,
+                    missingWetWeight = missWet,
+                    missingTaxonomy = missTax,
+                    completenessScore = score,
+                )
+            }
+
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("数据集操作", style = MaterialTheme.typography.titleMedium)
@@ -262,19 +417,91 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                 )
 
                 Text("主操作", style = MaterialTheme.typography.titleSmall)
-                Button(onClick = { viewModel.createNewDataset() }, modifier = Modifier.fillMaxWidth()) { Text("新建数据集") }
-                OutlinedButton(
-                    enabled = !excelImportBusy,
-                    onClick = { importTable1Launcher.launch(arrayOf(MIME_XLSX)) },
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { viewModel.createNewDataset() }, modifier = Modifier.weight(1f)) { Text("新建数据集") }
+                    OutlinedButton(
+                        onClick = {
+                            val demo = com.plankton.one102.domain.SampleDatasetFactory.createDemoReservoirDataset()
+                            viewModel.importNewDataset(demo)
+                            message = "已载入示范水库数据集（5 点位 · 12 物种），可直接体验图表与 Word 报告！"
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("载入示范水库") }
+                }
+                Button(
+                    enabled = !excelImportBusy && !aiCleanBusy,
+                    onClick = {
+                        importSmartLauncher.launch(
+                            arrayOf(
+                                MIME_XLSX,
+                                "application/vnd.ms-excel",
+                                "text/csv",
+                                "text/tab-separated-values",
+                                "text/comma-separated-values",
+                                "text/plain",
+                                "*/*",
+                            ),
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (excelImportBusy) "表1导入中…" else "从表1（计数表）导入新数据集") }
-                OutlinedButton(
-                    enabled = !excelImportBusy,
-                    onClick = { importSimpleTableLauncher.launch(arrayOf(MIME_XLSX)) },
+                ) { Text(if (excelImportBusy) "智能导入中…" else "智能导入数据集（Excel / CSV / TXT）") }
+                if (!settings.aiUiHidden) {
+                    OutlinedButton(
+                        enabled = !excelImportBusy && !aiCleanBusy,
+                        onClick = {
+                            importAiCleanLauncher.launch(
+                                arrayOf(
+                                    MIME_XLSX,
+                                    "application/vnd.ms-excel",
+                                    "text/csv",
+                                    "text/plain",
+                                    "*/*",
+                                ),
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (aiCleanBusy) "AI 云端清洗中…" else "AI 云端清洗导入（不规范/错乱文件专用）") }
+                }
+                var legacyToolsExpanded by remember { mutableStateOf(false) }
+                TextButton(
+                    onClick = { legacyToolsExpanded = !legacyToolsExpanded },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text(if (excelImportBusy) "简表导入中…" else "从简表（四大类+物种）导入新数据集") }
+                ) { Text(if (legacyToolsExpanded) "收起兼容导入与模板下载" else "展开更多：旧版表1/简表导入与模板下载") }
+                if (legacyToolsExpanded) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            enabled = !excelImportBusy && !aiCleanBusy,
+                            onClick = { importTable1Launcher.launch(arrayOf(MIME_XLSX, "application/vnd.ms-excel", "*/*")) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("从表1导入") }
+                        OutlinedButton(
+                            enabled = !excelImportBusy && !aiCleanBusy,
+                            onClick = { importSimpleTableLauncher.launch(arrayOf(MIME_XLSX, "application/vnd.ms-excel", "*/*")) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("从简表导入") }
+                    }
+                    Text("导出兼容导入模板", style = MaterialTheme.typography.titleSmall)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { exportExcelTemplateLauncher.launch("浮游动物兼容导入模板.xlsx") },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Excel 模板") }
+                        OutlinedButton(
+                            onClick = { exportCsvTemplateLauncher.launch("浮游动物兼容导入模板.csv") },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("CSV 模板") }
+                        OutlinedButton(
+                            onClick = { exportTxtTemplateLauncher.launch("浮游动物兼容导入模板.txt") },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("TXT 模板") }
+                    }
+                }
 
-                Text("备份与分享", style = MaterialTheme.typography.titleSmall)
+                Text("双机同步与备份分享", style = MaterialTheme.typography.titleSmall)
+                Button(
+                    onClick = onOpenSync,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("打开数据同步中心（局域网 / 热点 / 蓝牙）") }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -311,11 +538,20 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
 
         if (message != null) {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    message!!,
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        message!!,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    val failedUri = lastFailedImportUri
+                    if (failedUri != null && !settings.aiUiHidden) {
+                        Button(
+                            enabled = !aiCleanBusy && !excelImportBusy,
+                            onClick = { runAiCleanImport(failedUri) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(if (aiCleanBusy) "AI 清洗中…" else "尝试用云端 AI 清洗并导入此文件") }
+                    }
+                }
             }
         }
 
@@ -369,6 +605,50 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                             Text("… 另有 ${sorted.size - shown.size} 条变化", style = MaterialTheme.typography.bodySmall)
                         }
                     }
+                    if (!settings.aiUiHidden) {
+                        Button(
+                            enabled = !compareAiBusy,
+                            onClick = {
+                                compareAiBusy = true
+                                compareAiError = null
+                                scope.launch {
+                                    val res = runCatching {
+                                        runDatasetCompareInterpretation(compareAValue, compareBValue, settings)
+                                    }
+                                    res.fold(
+                                        onSuccess = { compareAiText = it },
+                                        onFailure = { compareAiError = "AI 对比解读失败：${it.message ?: it}" },
+                                    )
+                                    compareAiBusy = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (compareAiBusy) "AI 正在解读两批次群落变化…" else "AI 群落对比解读（环评/科研段落）")
+                        }
+                        if (compareAiError != null) {
+                            Text(compareAiError!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (!compareAiText.isNullOrBlank()) {
+                            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text("AI 群落对比解读", style = MaterialTheme.typography.titleSmall)
+                                        TextButton(
+                                            onClick = {
+                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                cm.setPrimaryClip(ClipData.newPlainText("AI群落对比解读", compareAiText.orEmpty()))
+                                                Toast.makeText(context, "已复制解读内容", Toast.LENGTH_SHORT).show()
+                                            },
+                                        ) { Text("复制") }
+                                    }
+                                    SelectionContainer {
+                                        Text(compareAiText.orEmpty(), style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -402,7 +682,7 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                             renameText = ds.titlePrefix
                         },
                         onDuplicate = { viewModel.duplicateDataset(ds.id) },
-                        onDelete = { viewModel.deleteDataset(ds.id) },
+                        onDelete = { deleteTarget = ds },
                     )
                 }
 
@@ -436,7 +716,7 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
                                                 renameText = ds.titlePrefix
                                             },
                                             onDuplicate = { viewModel.duplicateDataset(ds.id) },
-                                            onDelete = { viewModel.deleteDataset(ds.id) },
+                                            onDelete = { deleteTarget = ds },
                                         )
                                     }
                                 }
@@ -546,6 +826,47 @@ fun DatasetsScreen(viewModel: MainViewModel, padding: PaddingValues) {
             },
             containerColor = dialogColor,
             shape = dialogShape,
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteDataset(target.id)
+                        deleteTarget = null
+                    },
+                ) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
+            title = { Text("删除数据集") },
+            text = { Text("确定要永久删除「${datasetTitle(target)}」吗？该操作不可撤销。") },
+            containerColor = dialogColor,
+            shape = dialogShape,
+        )
+    }
+
+    pendingImportPreview?.let { preview ->
+        val srcUri = pendingImportSourceUri
+        DatasetImportPreviewDialog(
+            preview = preview,
+            titleDraft = pendingImportTitle,
+            onTitleChange = { pendingImportTitle = it },
+            canFallbackToAi = srcUri != null && !settings.aiUiHidden && !preview.formatLabel.contains("AI"),
+            onRetryWithAi = {
+                pendingImportPreview = null
+                if (srcUri != null) runAiCleanImport(srcUri)
+            },
+            onConfirm = {
+                val finalDs = preview.dataset.copy(titlePrefix = pendingImportTitle.trim())
+                viewModel.importNewDataset(finalDs)
+                val warnPart = if (preview.warnings.isNotEmpty()) "\n提示：${preview.warnings.joinToString("；")}" else ""
+                message = "已导入「${finalDs.titlePrefix.ifBlank { "未命名数据集" }}」：点位 ${finalDs.points.size} · 物种 ${finalDs.species.size}$warnPart"
+                pendingImportPreview = null
+            },
+            onDismiss = { pendingImportPreview = null },
         )
     }
 

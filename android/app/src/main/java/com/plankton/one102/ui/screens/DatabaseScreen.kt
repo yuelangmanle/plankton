@@ -3,8 +3,11 @@ package com.plankton.one102.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,15 +75,21 @@ import com.plankton.one102.domain.DEFAULT_WET_WEIGHT_LIBRARY_ID
 import com.plankton.one102.domain.DEFAULT_WET_WEIGHT_LIBRARY_NAME
 import com.plankton.one102.domain.normalizeLvl1Name
 import com.plankton.one102.domain.toConfig
+import com.plankton.one102.export.WetWeightExportRow
+import com.plankton.one102.export.buildDatabaseWetWeightExportBytes
 import com.plankton.one102.importer.buildExcelPreviewForAi
 import com.plankton.one102.importer.importSpeciesFromExcel
 import com.plankton.one102.ui.DatabaseViewModel
 import com.plankton.one102.ui.MainViewModel
 import com.plankton.one102.ui.components.GlassBackground
 import com.plankton.one102.ui.components.GlassCard
+import com.plankton.one102.ui.components.IosHairlineDivider
 import com.plankton.one102.ui.dialogs.TaxonomyQueryDialog
+import com.plankton.one102.ui.dialogs.WetWeightCalculatorDialog
 import com.plankton.one102.ui.dialogs.WetWeightQueryDialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -88,6 +98,11 @@ import java.util.UUID
 private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 private enum class ImportMode { Strict, Ai }
+private enum class DbWetWeightSourceFilter(val label: String) {
+    All("全部（内置+自建）"),
+    BuiltinOnly("仅内置库"),
+    CustomOnly("仅自建湿重库"),
+}
 
 private fun Context.copyToClipboard(label: String, text: String) {
     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -451,23 +466,173 @@ fun DatabaseScreen(
         }
     }
 
-    val filtered = remember(items, q) { items.filter { matchQuery(it, q) } }
+    var wetExportExpanded by rememberSaveable { mutableStateOf(false) }
+    var wetSourceFilter by remember { mutableStateOf(DbWetWeightSourceFilter.All) }
+    var wetSelectMode by remember { mutableStateOf(false) }
+    var selectedWetNames by remember { mutableStateOf(setOf<String>()) }
+    var wetExportFormatted by remember(settings.exportWithFormatting) { mutableStateOf(settings.exportWithFormatting) }
+    var wetExportBusy by remember { mutableStateOf(false) }
+    var wetExportMessage by remember { mutableStateOf<String?>(null) }
+    var wetLibMenuOpen by remember { mutableStateOf(false) }
+    var wetPreviewOpen by remember { mutableStateOf(false) }
 
+    var debouncedQuery by remember { mutableStateOf(q) }
+    LaunchedEffect(q) {
+        if (q.isBlank()) {
+            debouncedQuery = ""
+        } else {
+            kotlinx.coroutines.delay(150)
+            debouncedQuery = q
+        }
+    }
+    val filtered = remember(items, debouncedQuery, wetSourceFilter) {
+        items.filter { item ->
+            val matchesSource = when (wetSourceFilter) {
+                DbWetWeightSourceFilter.All -> true
+                DbWetWeightSourceFilter.BuiltinOnly -> item.sources.builtinWetWeight
+                DbWetWeightSourceFilter.CustomOnly -> item.sources.customWetWeight
+            }
+            matchesSource && matchQuery(item, debouncedQuery)
+        }
+    }
+    val exportableFiltered = remember(filtered) { filtered.filter { (it.wetWeightMg ?: 0.0) > 0.0 } }
+
+    fun buildSelectedWetRows(): List<WetWeightExportRow> {
+        val targets = if (selectedWetNames.isNotEmpty()) {
+            exportableFiltered.filter { it.nameCn in selectedWetNames }
+        } else {
+            exportableFiltered
+        }
+        return targets.map { item ->
+            val sourceText = when {
+                item.sources.customWetWeight && item.sources.builtinWetWeight -> "自建覆盖($activeLibraryName)"
+                item.sources.customWetWeight -> "自建($activeLibraryName)"
+                else -> "内置湿重库"
+            }
+            WetWeightExportRow(
+                nameCn = item.nameCn,
+                nameLatin = item.nameLatin,
+                wetWeightMg = item.wetWeightMg ?: 0.0,
+                group = item.taxonomy?.lvl1,
+                sub = item.taxonomy?.lvl4,
+                sourceLabel = sourceText,
+            )
+        }
+    }
+
+    fun buildWetExportFilename(count: Int): String {
+        val srcTag = when (wetSourceFilter) {
+            DbWetWeightSourceFilter.All -> "全部"
+            DbWetWeightSourceFilter.BuiltinOnly -> "内置库"
+            DbWetWeightSourceFilter.CustomOnly -> activeLibraryName
+        }
+        val fmtTag = if (wetExportFormatted) "" else "-纯数据"
+        return "平均湿重-$srcTag-${count}条$fmtTag.xlsx"
+    }
+
+    fun buildWetSheetTitle(): String = when (wetSourceFilter) {
+        DbWetWeightSourceFilter.All -> "平均湿重-全部"
+        DbWetWeightSourceFilter.BuiltinOnly -> "平均湿重-内置库"
+        DbWetWeightSourceFilter.CustomOnly -> "平均湿重-$activeLibraryName"
+    }
+
+    fun shareDatabaseWetWeight() {
+        if (wetExportBusy) return
+        wetExportBusy = true
+        wetExportMessage = null
+        scope.launch {
+            val res = runCatching {
+                val rows = buildSelectedWetRows()
+                if (rows.isEmpty()) error("没有可分享的平均湿重条目")
+                val bytes = withContext(Dispatchers.Default) {
+                    buildDatabaseWetWeightExportBytes(
+                        rows = rows,
+                        sheetTitle = buildWetSheetTitle(),
+                        formatted = wetExportFormatted,
+                        metadata = settings.excelMetadata,
+                    )
+                }
+                val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                val file = File(dir, buildWetExportFilename(rows.size))
+                withContext(Dispatchers.IO) { file.writeBytes(bytes) }
+                val shareUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = MIME_XLSX
+                    putExtra(Intent.EXTRA_STREAM, shareUri)
+                    putExtra(Intent.EXTRA_SUBJECT, file.name)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "分享平均湿重表格"))
+                rows.size
+            }
+            res.onSuccess { count ->
+                wetExportMessage = "已生成并调起分享（$count 条）"
+            }.onFailure { err ->
+                val msg = "分享平均湿重失败：${err.message ?: err}"
+                wetExportMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+            wetExportBusy = false
+        }
+    }
+
+    val exportDbWetWeightLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(MIME_XLSX),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (wetExportBusy) return@rememberLauncherForActivityResult
+        wetExportBusy = true
+        wetExportMessage = null
+        scope.launch {
+            val res = runCatching {
+                val rows = buildSelectedWetRows()
+                if (rows.isEmpty()) error("没有可导出的平均湿重条目（请先勾选或切换来源）")
+                val bytes = withContext(Dispatchers.Default) {
+                    buildDatabaseWetWeightExportBytes(
+                        rows = rows,
+                        sheetTitle = buildWetSheetTitle(),
+                        formatted = wetExportFormatted,
+                        metadata = settings.excelMetadata,
+                    )
+                }
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        ?: error("无法写入目标文件")
+                }
+                rows.size
+            }
+            val msg = res.fold(
+                onSuccess = { "已导出 $it 条平均湿重数据（${if (wetExportFormatted) "带格式" else "纯数据"}）" },
+                onFailure = { "导出平均湿重失败：${it.message ?: it.toString()}" },
+            )
+            wetExportMessage = msg
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            wetExportBusy = false
+        }
+    }
+
+    // 关键修复：整页改为单一 LazyColumn 连续滚动，展开“导入/清理”或“平均湿重导出”后依然全屏流畅滑动！
     GlassBackground {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(16.dp),
+                .padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp),
         ) {
-            Text("数据库", style = MaterialTheme.typography.titleLarge)
-        Text(
-            "展示本机内置“分类库”与“平均湿重库”，并支持用“自定义覆盖”进行增删改。这里的修改会影响后续自动补齐与导出计算。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-        )
+            item(key = "db-header") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("数据库", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "展示本机内置“分类库”与“平均湿重库”，并支持用“自定义覆盖”进行增删改。这里的修改会影响后续自动补齐与导出计算。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                }
+            }
 
+            item(key = "db-import-card") {
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
@@ -641,42 +806,181 @@ fun DatabaseScreen(
                 }
             }
         }
+            }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedTextField(
-                value = q,
-                onValueChange = { q = it },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                label = { Text("搜索") },
-                placeholder = { Text("中文名/拉丁名/分类…") },
-            )
-            Button(
-                onClick = { editor = SpeciesDbItem(nameCn = "") },
-            ) { Text("新增") }
+            item(key = "db-wet-export-card") {
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("平均湿重导出（支持单选 / 多选 / 全选）", style = MaterialTheme.typography.titleMedium)
+                    IconButton(onClick = { wetExportExpanded = !wetExportExpanded }) {
+                        Icon(
+                            imageVector = if (wetExportExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (wetExportExpanded) "收起" else "展开",
+                        )
+                    }
+                }
+                if (!wetExportExpanded) {
+                    Text(
+                        "可切换内置数据库或自建湿重库，支持单选、多选、全选导出平均湿重 Excel（当前可导出 ${exportableFiltered.size} 条）。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        DbWetWeightSourceFilter.values().forEach { filter ->
+                            val selected = wetSourceFilter == filter
+                            if (selected) {
+                                Button(
+                                    onClick = {},
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                ) { Text(filter.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = {
+                                        wetSourceFilter = filter
+                                        selectedWetNames = emptySet()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                ) { Text(filter.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            }
+                        }
+                    }
+                    if (wetSourceFilter != DbWetWeightSourceFilter.BuiltinOnly) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("当前自建湿重库：", style = MaterialTheme.typography.bodySmall)
+                            Box {
+                                OutlinedButton(onClick = { wetLibMenuOpen = true }) { Text(activeLibraryName) }
+                                DropdownMenu(expanded = wetLibMenuOpen, onDismissRequest = { wetLibMenuOpen = false }) {
+                                    libraries.forEach { lib ->
+                                        DropdownMenuItem(
+                                            text = { Text(lib.name) },
+                                            onClick = {
+                                                wetLibMenuOpen = false
+                                                mainViewModel.saveSettings(settings.copy(activeWetWeightLibraryId = lib.id))
+                                                selectedWetNames = emptySet()
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = {
+                                wetSelectMode = !wetSelectMode
+                                if (!wetSelectMode) selectedWetNames = emptySet()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (wetSelectMode) "退出勾选" else "开启勾选(单/多选)") }
+                        OutlinedButton(
+                            onClick = {
+                                wetSelectMode = true
+                                selectedWetNames = exportableFiltered.map { it.nameCn }.toSet()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("全选(${exportableFiltered.size})") }
+                        OutlinedButton(
+                            enabled = selectedWetNames.isNotEmpty(),
+                            onClick = { selectedWetNames = emptySet() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("清空") }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("导出带格式样式（关闭则纯数据）", style = MaterialTheme.typography.bodySmall)
+                        Checkbox(checked = wetExportFormatted, onCheckedChange = { wetExportFormatted = it })
+                    }
+                    val exportCount = if (selectedWetNames.isNotEmpty()) {
+                        exportableFiltered.count { it.nameCn in selectedWetNames }
+                    } else {
+                        exportableFiltered.size
+                    }
+                    Button(
+                        enabled = !wetExportBusy && exportCount > 0,
+                        onClick = {
+                            exportDbWetWeightLauncher.launch(buildWetExportFilename(exportCount))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        val label = if (selectedWetNames.isNotEmpty()) "导出已选平均湿重（$exportCount 条）" else "导出当前全部平均湿重（$exportCount 条）"
+                        Text(if (wetExportBusy) "处理中…" else label)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            enabled = !wetExportBusy && exportCount > 0,
+                            onClick = { wetPreviewOpen = true },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("预览表格") }
+                        OutlinedButton(
+                            enabled = !wetExportBusy && exportCount > 0,
+                            onClick = ::shareDatabaseWetWeight,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("直接分享") }
+                    }
+                    if (wetExportMessage != null) {
+                        Text(
+                            wetExportMessage!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
         }
+            }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(onClick = onOpenTree, modifier = Modifier.weight(1f)) { Text("分类路线图") }
-            OutlinedButton(onClick = onOpenMindMap, modifier = Modifier.weight(1f)) { Text("思维导图") }
-        }
-        Text(
-            "共 ${filtered.size} 条",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+            item(key = "db-search-tools") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = q,
+                            onValueChange = { q = it },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            label = { Text("搜索") },
+                            placeholder = { Text("中文名/拉丁名/分类…") },
+                        )
+                        Button(
+                            onClick = { editor = SpeciesDbItem(nameCn = "") },
+                        ) { Text("新增") }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = onOpenTree, modifier = Modifier.weight(1f)) { Text("分类路线图") }
+                        OutlinedButton(onClick = onOpenMindMap, modifier = Modifier.weight(1f)) { Text("思维导图") }
+                    }
+                    Text(
+                        "共 ${filtered.size} 条${if (wetSelectMode) " · 已选 ${selectedWetNames.size} 条" else ""}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
         if (filtered.isEmpty()) {
-            Text("暂无条目。", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+            item(key = "db-empty") {
+                Text("暂无条目。", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f))
+            }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().weight(1f, fill = true),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
                 items(filtered, key = { it.nameCn }) { item ->
+                    val canExportWet = (item.wetWeightMg ?: 0.0) > 0.0
                     GlassCard(
                         modifier = Modifier.fillMaxWidth(),
                         elevation = 0.dp,
@@ -686,6 +990,15 @@ fun DatabaseScreen(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (wetSelectMode) {
+                                Checkbox(
+                                    checked = item.nameCn in selectedWetNames,
+                                    enabled = canExportWet,
+                                    onCheckedChange = { checked ->
+                                        selectedWetNames = if (checked) selectedWetNames + item.nameCn else selectedWetNames - item.nameCn
+                                    },
+                                )
+                            }
                             Column(
                                 modifier = Modifier.weight(1f),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -760,6 +1073,88 @@ fun DatabaseScreen(
         }
     }
 
+    if (wetPreviewOpen) {
+        val previewRows = remember(exportableFiltered, selectedWetNames, wetSourceFilter, activeLibraryName) {
+            buildSelectedWetRows()
+        }
+        AlertDialog(
+            onDismissRequest = { wetPreviewOpen = false },
+            title = { Text("平均湿重导出预览（${previewRows.size} 条）") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "来源：${buildWetSheetTitle()} · 格式：${if (wetExportFormatted) "带格式样式" else "纯数据"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    IosHairlineDivider()
+                    LazyColumn(
+                        modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(previewRows.take(300), key = { it.nameCn }) { row ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(row.nameCn, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        listOfNotNull(row.group?.takeIf { it.isNotBlank() }, row.sourceLabel.takeIf { it.isNotBlank() }).joinToString(" · "),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    "${formatMg(row.wetWeightMg)} mg/个",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            IosHairlineDivider()
+                        }
+                        if (previewRows.size > 300) {
+                            item {
+                                Text(
+                                    "… 仅预览前 300 条，完整导出/分享包含全部 ${previewRows.size} 条",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            wetPreviewOpen = false
+                            shareDatabaseWetWeight()
+                        },
+                    ) { Text("直接分享") }
+                    TextButton(
+                        onClick = {
+                            wetPreviewOpen = false
+                            exportDbWetWeightLauncher.launch(buildWetExportFilename(previewRows.size))
+                        },
+                    ) { Text("导出 Excel") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { wetPreviewOpen = false }) { Text("关闭") } },
+            containerColor = dialogColor,
+            shape = dialogShape,
+        )
+    }
+
     if (editor != null) {
         val editing = editor!!
         val isNew = editing.nameCn.isBlank()
@@ -774,6 +1169,7 @@ fun DatabaseScreen(
         var error by remember(editing.nameCn) { mutableStateOf<String?>(null) }
         var taxQuery by remember(editing.nameCn) { mutableStateOf(false) }
         var wetQuery by remember(editing.nameCn) { mutableStateOf(false) }
+        var wetCalcOpen by remember(editing.nameCn) { mutableStateOf(false) }
 
         val configuration = LocalConfiguration.current
         val maxDialogHeight = (configuration.screenHeightDp.dp * 0.72f)
@@ -838,6 +1234,10 @@ fun DatabaseScreen(
                         singleLine = true,
                         placeholder = { Text("例如：0.0005") },
                     )
+                    OutlinedButton(
+                        onClick = { wetCalcOpen = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("体长/体积 → 湿重计算器") }
                     if (!settings.aiUiHidden) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
@@ -936,6 +1336,17 @@ fun DatabaseScreen(
                     lvl4 = taxonomy.lvl4
                     lvl5 = taxonomy.lvl5
                     taxQuery = false
+                },
+            )
+        }
+
+        if (wetCalcOpen) {
+            WetWeightCalculatorDialog(
+                speciesName = nameCn.trim(),
+                onDismiss = { wetCalcOpen = false },
+                onApply = { mg ->
+                    wet = formatMg(mg)
+                    wetCalcOpen = false
                 },
             )
         }
@@ -1092,5 +1503,4 @@ fun DatabaseScreen(
             shape = dialogShape,
         )
     }
-}
 }

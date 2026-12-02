@@ -237,8 +237,7 @@ fun SpeciesScreen(
 
     fun visionStatus(api: ApiConfig, blocked: Boolean): String? {
         if (!apiConfigured(api)) return "未配置 Base URL / Model"
-        if (blocked) return "当前模型不支持图片输入"
-        if (!isVisionModel(api.model, api.baseUrl)) return "当前模型不支持图片输入"
+        if (!isVisionModel(api.model, api.baseUrl)) return "当前为非对话专用模型（如向量/语音模型），请更换支持图片的模型"
         return null
     }
 
@@ -561,7 +560,7 @@ fun SpeciesScreen(
                                 }
                                 isContextLimitError(msg) && !triedReduceTokens -> {
                                     triedReduceTokens = true
-                                    tokens = (tokens * 0.6).toInt().coerceAtLeast(600)
+                                    tokens = (tokens * 0.6).toInt().coerceAtLeast(4096)
                                     rows = 1
                                     cols = 1
                                 }
@@ -601,11 +600,11 @@ fun SpeciesScreen(
                         json = extractFinalImageJson(strictRaw)
                     }
                     if (json == null) {
-                        json = extractFinalImageJson(client.call(api, buildImageRepairPrompt(raw), maxTokens = 900))
+                        json = extractFinalImageJson(client.call(api, buildImageRepairPrompt(raw), maxTokens = 8192))
                     }
                     var parsed = json?.let { parseAiImageImport(it) }
                     if (parsed != null && (parsed.points.isEmpty() || parsed.points.all { it.species.isEmpty() })) {
-                        val detailRaw = runCatching { callVisionWithFallback(uri, detailPrompt, maxTokens + 400, sourceImageIndex) }
+                        val detailRaw = runCatching { callVisionWithFallback(uri, detailPrompt, (maxTokens + 4096).coerceAtMost(32768), sourceImageIndex) }
                             .getOrElse { err ->
                                 warnings += "$labelIndex 识别失败：${describeVisionError(err.message ?: err.toString())}"
                                 null
@@ -631,8 +630,8 @@ fun SpeciesScreen(
                 return if (warnings.isEmpty()) merged else merged.copy(warnings = merged.warnings + warnings)
             }
 
-            val baseTokens = if (imagesSnapshot.size > 1) 2000 else 1600
-            val imageTokens = if (imagesSnapshot.size > 1) 2600 else 2000
+            val baseTokens = 16384
+            val imageTokens = 16384
             val shouldThrottle = listOf(
                 useApi1 to settingsSnapshot.api1,
                 useApi2 to settingsSnapshot.api2,
@@ -1034,17 +1033,26 @@ fun SpeciesScreen(
         viewModel.updateCurrentDataset { cur -> cur.copy(species = cur.species.filter { it.id != speciesId }) }
     }
 
+    var pendingScrollSpeciesId by remember(ds.id) { mutableStateOf<Id?>(null) }
+    var morphologyDialogOpen by remember { mutableStateOf(false) }
+
     fun addBlankSpecies() {
+        val blank = createBlankSpecies(ds.points.map { it.id })
         viewModel.updateCurrentDataset { cur ->
-            cur.copy(species = cur.species + createBlankSpecies(cur.points.map { it.id }))
+            cur.copy(species = cur.species + blank.copy(countsByPointId = cur.points.associate { it.id to 0 }))
         }
+        activeSpeciesId = blank.id
+        pendingScrollSpeciesId = blank.id
         performHaptic(context, settings, HapticKind.Success)
-        Toast.makeText(context, "已新增空白物种", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "已新增空白物种并跳转定位", Toast.LENGTH_SHORT).show()
     }
 
     fun addFromDatabase(entry: SpeciesDbItem) {
-        if (ds.species.any { it.nameCn == entry.nameCn }) {
-            Toast.makeText(context, "已存在：${entry.nameCn}", Toast.LENGTH_SHORT).show()
+        val existing = ds.species.firstOrNull { it.nameCn == entry.nameCn }
+        if (existing != null) {
+            activeSpeciesId = existing.id
+            pendingScrollSpeciesId = existing.id
+            Toast.makeText(context, "已存在：${entry.nameCn}，已自动跳转定位", Toast.LENGTH_SHORT).show()
             return
         }
         scope.launch {
@@ -1066,7 +1074,8 @@ fun SpeciesScreen(
             }
             performHaptic(context, settings, HapticKind.Success)
             activeSpeciesId = id
-            Toast.makeText(context, "已添加物种：${entry.nameCn}", Toast.LENGTH_SHORT).show()
+            pendingScrollSpeciesId = id
+            Toast.makeText(context, "已添加并定位：${entry.nameCn}", Toast.LENGTH_SHORT).show()
             addDialogState = addDialogState.copy(query = "")
         }
     }
@@ -1634,6 +1643,26 @@ fun SpeciesScreen(
         }
     }
 
+    LaunchedEffect(pendingScrollSpeciesId, groupedSpecies, settings.aiUiHidden) {
+        val targetId = pendingScrollSpeciesId ?: return@LaunchedEffect
+        val baseOffset = if (settings.aiUiHidden) 7 else 8
+        var idx = baseOffset
+        var foundIndex: Int? = null
+        for ((_, list) in groupedSpecies) {
+            idx += 1 // group header
+            val pos = list.indexOfFirst { it.id == targetId }
+            if (pos >= 0) {
+                foundIndex = idx + pos
+                break
+            }
+            idx += list.size
+        }
+        if (foundIndex != null) {
+            listState.animateScrollToItem(index = foundIndex, scrollOffset = -60)
+            pendingScrollSpeciesId = null
+        }
+    }
+
     CompositionLocalProvider(
         LocalGlassPrefs provides GlassPrefs(
             enabled = settings.glassEffectEnabled,
@@ -1840,12 +1869,13 @@ fun SpeciesScreen(
                 }
 
                 item(key = "add-buttons") {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { addDialogState = addDialogState.copy(visible = true) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1.1f),
                         ) { Text("添加物种") }
-                        OutlinedButton(onClick = ::addBlankSpecies, modifier = Modifier.weight(1f)) { Text("新增空白") }
+                        OutlinedButton(onClick = ::addBlankSpecies, modifier = Modifier.weight(0.95f)) { Text("新增空白") }
+                        OutlinedButton(onClick = { morphologyDialogOpen = true }, modifier = Modifier.weight(0.95f)) { Text("形态速查") }
                     }
                 }
 
@@ -1922,6 +1952,41 @@ fun SpeciesScreen(
             }
         }
     }
+    }
+
+    if (morphologyDialogOpen) {
+        val currentSp = ds.species.firstOrNull { it.id == activeSpeciesId }
+        var morphQuery by remember(activeSpeciesId) { mutableStateOf(currentSp?.nameCn.orEmpty()) }
+        val hint = remember(morphQuery, currentSp?.taxonomy?.lvl1) {
+            com.plankton.one102.domain.SpeciesMorphologyGuide.lookup(
+                nameCn = morphQuery,
+                lvl1 = currentSp?.taxonomy?.lvl1.orEmpty(),
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { morphologyDialogOpen = false },
+            title = { Text("离线镜检 · 形态鉴别速查") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = morphQuery,
+                        onValueChange = { morphQuery = it },
+                        label = { Text("输入物种/属名（默认当前选中物种）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (hint != null) {
+                        Text("${hint.title}（${hint.group}）", style = MaterialTheme.typography.titleSmall)
+                        Text("典型体长：${hint.bodyLengthUm}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        Text("鉴别要点：${hint.keyFeatures}", style = MaterialTheme.typography.bodySmall)
+                        Text("易混提示：${hint.confusableWith}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        Text("未命中内置速查词条，可输入属名（如：龟甲轮虫、臂尾轮虫、多肢轮虫、象鼻溞、剑水蚤、哲水蚤、无节幼体、砂壳虫）。", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { morphologyDialogOpen = false }) { Text("关闭") } },
+        )
     }
 
     SpeciesAddFromDatabaseDialog(

@@ -11,6 +11,7 @@ import com.plankton.one102.data.repo.BackupRepository
 import com.plankton.one102.data.repo.TaxonomyRepository
 import com.plankton.one102.data.repo.TaxonomyOverrideRepository
 import com.plankton.one102.data.repo.WetWeightRepository
+import com.plankton.one102.data.sync.SyncSnapshotRepository
 import com.plankton.one102.voiceassistant.VoiceAssistantHub
 
 class PlanktonApplication : Application() {
@@ -24,6 +25,15 @@ class PlanktonApplication : Application() {
   val taxonomyOverrideRepository: TaxonomyOverrideRepository by lazy { TaxonomyOverrideRepository(database.taxonomyDao()) }
   val aliasRepository: AliasRepository by lazy { AliasRepository(database.aliasDao()) }
   val aiCacheRepository: AiCacheRepository by lazy { AiCacheRepository(database.aiCacheDao()) }
+  val syncSnapshotRepository: SyncSnapshotRepository by lazy {
+    SyncSnapshotRepository(
+      datasetRepo = datasetRepository,
+      wetWeightDao = database.wetWeightDao(),
+      wetWeightLibraryDao = database.wetWeightLibraryDao(),
+      taxonomyDao = database.taxonomyDao(),
+      aliasDao = database.aliasDao(),
+    )
+  }
   val backupRepository: BackupRepository by lazy {
     BackupRepository(
       context = this,
@@ -44,5 +54,8 @@ class PlanktonApplication : Application() {
       AppLogger.logError(this, "crash", "Uncaught exception on ${thread.name}", throwable)
       previous?.uncaughtException(thread, throwable)
     }
+    Thread {
+      runCatching { com.plankton.one102.data.cache.TempCacheCleaner.cleanupStaleFiles(this) }
+    }.start()
   }
 }

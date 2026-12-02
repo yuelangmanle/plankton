@@ -21,8 +21,8 @@ data class DensityTokens(
 data class AppDesignTokens(
     val cardBorderColor: Color = GlassBorder,
     val cardShadowColor: Color = GlassShadow,
-    val navGlassAlphaBlur: Float = 0.68f,
-    val navGlassAlphaNoBlur: Float = 0.92f,
+    val navGlassAlphaBlur: Float = 0.94f,
+    val navGlassAlphaNoBlur: Float = 0.98f,
 )
 
 fun densityTokens(mode: UiDensityMode): DensityTokens {
@@ -30,16 +30,16 @@ fun densityTokens(mode: UiDensityMode): DensityTokens {
         UiDensityMode.Standard -> DensityTokens(
             mode = mode,
             scale = 1f,
-            cardCorner = 18.dp,
-            cardElevation = 4.dp,
+            cardCorner = 14.dp,
+            cardElevation = 1.dp,
             sectionGap = 12.dp,
-            blockPadding = 12.dp,
+            blockPadding = 14.dp,
         )
         UiDensityMode.Compact -> DensityTokens(
             mode = mode,
-            scale = 0.9f,
-            cardCorner = 14.dp,
-            cardElevation = 2.dp,
+            scale = 0.92f,
+            cardCorner = 12.dp,
+            cardElevation = 0.5.dp,
             sectionGap = 8.dp,
             blockPadding = 10.dp,
         )

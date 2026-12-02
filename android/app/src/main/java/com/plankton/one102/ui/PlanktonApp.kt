@@ -11,6 +11,7 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.TableView
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,8 +39,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.background
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import com.plankton.one102.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -84,10 +96,12 @@ import com.plankton.one102.ui.screens.AiCacheScreen
 import com.plankton.one102.ui.screens.ChartsScreen
 import com.plankton.one102.ui.screens.SpeciesEditScreen
 import com.plankton.one102.ui.screens.OpsCenterScreen
+import com.plankton.one102.ui.screens.SyncCenterScreen
 import com.plankton.one102.ui.components.GlobalAssistantOverlay
 import com.plankton.one102.ui.components.GlassPrefs
 import com.plankton.one102.ui.components.LocalGlassPrefs
 import com.plankton.one102.ui.components.GlassCard
+import com.plankton.one102.ui.components.IosHairlineDivider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.plankton.one102.domain.UiMode
 import com.plankton.one102.ui.theme.GlassBorder
@@ -106,25 +120,42 @@ private enum class Tab(val route: String, val label: String) {
 
 @Composable
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3WindowSizeClassApi::class)
-fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
+fun PlanktonApp() {
     val navController = rememberNavController()
-    val wetWeightsViewModel: WetWeightsViewModel = viewModel()
+    val context = LocalContext.current
+    val application = context.applicationContext as android.app.Application
+    val datasetViewModel: DatasetViewModel = viewModel()
+    val importExportViewModel: ImportExportViewModel = viewModel()
+    val settingsViewModel: SettingsViewModel = viewModel()
     val databaseViewModel: DatabaseViewModel = viewModel()
+    val viewModel: MainViewModel = viewModel(
+        factory = remember(application, datasetViewModel, importExportViewModel, settingsViewModel) {
+            MainViewModel.factory(application, datasetViewModel, importExportViewModel, settingsViewModel)
+        },
+    )
+    val wetWeightsViewModel: WetWeightsViewModel = viewModel()
     val aliasViewModel: AliasViewModel = viewModel()
     val aiCacheViewModel: AiCacheViewModel = viewModel()
     val tabs = listOf(Tab.Points, Tab.Species, Tab.Assistant, Tab.Preview)
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val voicePayload by viewModel.voiceAssistantPayload.collectAsStateWithLifecycle()
-    val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
-    val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
-    val taskFeedback by viewModel.taskFeedback.collectAsStateWithLifecycle()
+    val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+    val voicePayload by settingsViewModel.voiceAssistantPayload.collectAsStateWithLifecycle()
+    val canUndo by datasetViewModel.canUndo.collectAsStateWithLifecycle()
+    val canRedo by datasetViewModel.canRedo.collectAsStateWithLifecycle()
+    val taskFeedback by importExportViewModel.taskFeedback.collectAsStateWithLifecycle()
 
-    val context = LocalContext.current
-    LaunchedEffect(viewModel) {
-        viewModel.readOnlyEvents.collect { message ->
+    LaunchedEffect(datasetViewModel) {
+        datasetViewModel.readOnlyEvents.collect { message ->
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(taskFeedback.running, taskFeedback.title, taskFeedback.detail) {
+        if (!taskFeedback.running && taskFeedback.title.isNotBlank()) {
+            val dismissMs = if (taskFeedback.level == com.plankton.one102.domain.IssueLevel.Error) 6_500L else 4_500L
+            kotlinx.coroutines.delay(dismissMs)
+            importExportViewModel.clearTaskFeedback()
         }
     }
 
@@ -162,125 +193,136 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
         LocalDesignTokens provides AppDesignTokens(),
     ) {
         val densityTokens = LocalDensityTokens.current
+        val haptic = LocalHapticFeedback.current
+        val iosActiveBlue = Color(0xFF007AFF)
+        val iosInactiveGray = Color(0xFF8E8E93)
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
             topBar = {
                 if (!isFocusRoute) {
-                    TopAppBar(
-                        title = {
-                            Text(
-                                "浮游动物一体化",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    stringResource(R.string.app_name),
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            navigationIcon = {
+                                if (isSpeciesEditRoute || currentDestination?.route in setOf("datasets", "wetweights", "database", "database/tree", "database/mindmap", "settings", "aliases", "aicache", "charts", "docs", "ops", "sync") || currentDestination?.route?.startsWith("docs/") == true) {
+                                    IconButton(onClick = { navController.popBackStack() }) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                            contentDescription = "返回",
+                                            tint = iosActiveBlue,
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                IconButton(onClick = { navController.navigate("datasets") { launchSingleTop = true } }) {
+                                    Icon(imageVector = Icons.Outlined.Folder, contentDescription = "历史数据集")
+                                }
+                                IconButton(onClick = { navController.navigate("database") { launchSingleTop = true } }) {
+                                    Icon(imageVector = Icons.Outlined.Storage, contentDescription = "数据库与湿重库")
+                                }
+                                IconButton(onClick = { topMenuExpanded = true }) {
+                                    Icon(imageVector = Icons.Outlined.MoreVert, contentDescription = "更多")
+                                }
+                                DropdownMenu(
+                                    expanded = topMenuExpanded,
+                                    onDismissRequest = { topMenuExpanded = false },
+                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    shape = RoundedCornerShape(14.dp),
+                                ) {
+                                    if (isMainRoute) {
+                                        DropdownMenuItem(
+                                            text = { Text("撤销") },
+                                            enabled = canUndo,
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                viewModel.undoDatasetEdit()
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("重做") },
+                                            enabled = canRedo,
+                                            onClick = {
+                                                topMenuExpanded = false
+                                                viewModel.redoDatasetEdit()
+                                            },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("数据库（含湿重库）") },
+                                        onClick = {
+                                            topMenuExpanded = false
+                                            navController.navigate("database") { launchSingleTop = true }
+                                        },
+                                        leadingIcon = { Icon(imageVector = Icons.Outlined.Storage, contentDescription = null) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("数据同步中心") },
+                                        onClick = {
+                                            topMenuExpanded = false
+                                            navController.navigate("sync") { launchSingleTop = true }
+                                        },
+                                        leadingIcon = { Icon(imageVector = Icons.Outlined.Sync, contentDescription = null) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("设置") },
+                                        onClick = {
+                                            topMenuExpanded = false
+                                            navController.navigate("settings") { launchSingleTop = true }
+                                        },
+                                        leadingIcon = { Icon(imageVector = Icons.Outlined.Settings, contentDescription = null) },
+                                    )
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = Color(0xFFF2F2F7),
+                                scrolledContainerColor = Color(0xFFF2F2F7),
+                                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                                actionIconContentColor = MaterialTheme.colorScheme.onSurface,
+                            ),
                         )
-                    },
-                    navigationIcon = {
-                            if (isSpeciesEditRoute || currentDestination?.route in setOf("datasets", "wetweights", "database", "database/tree", "database/mindmap", "settings", "aliases", "aicache", "charts", "docs", "ops") || currentDestination?.route?.startsWith("docs/") == true) {
-                                IconButton(onClick = { navController.popBackStack() }) {
-                                    Icon(imageVector = Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
-                                }
-                            }
-                        },
-                        actions = {
-                            IconButton(onClick = { navController.navigate("datasets") { launchSingleTop = true } }) {
-                                Icon(imageVector = Icons.Outlined.Folder, contentDescription = "历史数据集")
-                            }
-                            IconButton(onClick = { navController.navigate("wetweights") { launchSingleTop = true } }) {
-                                Icon(imageVector = Icons.Outlined.Search, contentDescription = "湿重库")
-                            }
-                            IconButton(onClick = { topMenuExpanded = true }) {
-                                Icon(imageVector = Icons.Outlined.MoreVert, contentDescription = "更多")
-                            }
-                            DropdownMenu(
-                                expanded = topMenuExpanded,
-                                onDismissRequest = { topMenuExpanded = false },
-                            ) {
-                                if (isMainRoute) {
-                                    DropdownMenuItem(
-                                        text = { Text("撤销") },
-                                        enabled = canUndo,
-                                        onClick = {
-                                            topMenuExpanded = false
-                                            viewModel.undoDatasetEdit()
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("重做") },
-                                        enabled = canRedo,
-                                        onClick = {
-                                            topMenuExpanded = false
-                                            viewModel.redoDatasetEdit()
-                                        },
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("数据库") },
-                                    onClick = {
-                                        topMenuExpanded = false
-                                        navController.navigate("database") { launchSingleTop = true }
-                                    },
-                                    leadingIcon = { Icon(imageVector = Icons.Outlined.Storage, contentDescription = null) },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("设置") },
-                                    onClick = {
-                                        topMenuExpanded = false
-                                        navController.navigate("settings") { launchSingleTop = true }
-                                    },
-                                    leadingIcon = { Icon(imageVector = Icons.Outlined.Settings, contentDescription = null) },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("运营中心") },
-                                    onClick = {
-                                        topMenuExpanded = false
-                                        navController.navigate("ops") { launchSingleTop = true }
-                                    },
-                                    leadingIcon = { Icon(imageVector = Icons.Outlined.SmartToy, contentDescription = null) },
-                                )
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(),
-                    )
+                        IosHairlineDivider()
+                    }
                 }
             },
             bottomBar = {
                 if (!useRail && isMainRoute) {
-                    val navShape = RoundedCornerShape(densityTokens.cardCorner)
+                    val navShape = RoundedCornerShape(22.dp)
                     val navTint = if (settings.glassEffectEnabled) {
-                        val baseAlpha = if (settings.blurEnabled) 0.4f else 0.8f
-                        val opacity = settings.glassOpacity.coerceIn(0.5f, 1.5f)
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = (baseAlpha * opacity).coerceIn(0.25f, 0.95f))
+                        val opacity = settings.glassOpacity.coerceIn(0.65f, 1.0f)
+                        Color(0xFFFFFFFF).copy(alpha = (0.94f * opacity).coerceIn(0.84f, 0.98f))
                     } else {
-                        MaterialTheme.colorScheme.surface
+                        Color(0xFFFFFFFF)
                     }
                     val itemColors = NavigationBarItemDefaults.colors(
-                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        selectedTextColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        indicatorColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
-                        unselectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
-                        unselectedTextColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
+                        selectedIconColor = iosActiveBlue,
+                        selectedTextColor = iosActiveBlue,
+                        indicatorColor = Color(0x16007AFF),
+                        unselectedIconColor = iosInactiveGray,
+                        unselectedTextColor = iosInactiveGray,
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(
-                                horizontal = (12.dp * densityTokens.scale),
+                                horizontal = (14.dp * densityTokens.scale),
                                 vertical = (8.dp * densityTokens.scale),
                             )
-                            .then(
-                                if (settings.glassEffectEnabled) {
-                                    Modifier
-                                        .shadow(
-                                            (6.dp * densityTokens.scale),
-                                            navShape,
-                                            spotColor = GlassShadow,
-                                            ambientColor = GlassShadow,
-                                        )
-                                        .clip(navShape)
-                                        .border(1.dp, GlassBorder, navShape)
-                                } else {
-                                    Modifier.clip(navShape)
-                                },
+                            .shadow(
+                                elevation = (8.dp * densityTokens.scale),
+                                shape = navShape,
+                                spotColor = GlassShadow,
+                                ambientColor = GlassShadow,
                             )
+                            .clip(navShape)
+                            .border(0.5.dp, Color(0xFFE5E5EA), navShape)
                             .background(navTint),
                     ) {
                         NavigationBar(
@@ -294,6 +336,9 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                                 NavigationBarItem(
                                     selected = selected,
                                     onClick = {
+                                        if (!selected) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
                                         navController.navigate(tab.route) {
                                             popUpTo(navController.graph.findStartDestination().id) {
                                                 saveState = true
@@ -311,8 +356,15 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                                         }
                                         Icon(imageVector = icon, contentDescription = tab.label)
                                     },
-                                    label = { Text(tab.label) },
-                                    colors = if (settings.glassEffectEnabled) itemColors else NavigationBarItemDefaults.colors(),
+                                    label = {
+                                        Text(
+                                            tab.label,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            ),
+                                        )
+                                    },
+                                    colors = itemColors,
                                 )
                             }
                         }
@@ -355,6 +407,21 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                     NavHost(
                         navController = navController,
                         startDestination = Tab.Points.route,
+                        enterTransition = {
+                            fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 18 }
+                        },
+                        exitTransition = {
+                            fadeOut(tween(180, easing = FastOutSlowInEasing))
+                        },
+                        popEnterTransition = {
+                            fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 18 }
+                        },
+                        popExitTransition = {
+                            fadeOut(tween(180, easing = FastOutSlowInEasing)) +
+                                slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 16 }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .padding(innerPadding)
@@ -393,7 +460,18 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                             )
                         }
                         composable(Tab.Preview.route) { PreviewScreen(viewModel, PaddingValues(), onOpenCharts = { navController.navigate("charts") }) }
-                        composable("datasets") { DatasetsScreen(viewModel, PaddingValues()) }
+                        composable("datasets") {
+                            DatasetsScreen(
+                                viewModel = viewModel,
+                                padding = PaddingValues(),
+                                onOpenSync = { navController.navigate("sync") { launchSingleTop = true } },
+                            )
+                        }
+                        composable("sync") {
+                            SyncCenterScreen(
+                                padding = PaddingValues(),
+                            )
+                        }
                         composable("wetweights") { WetWeightLibraryScreen(viewModel, wetWeightsViewModel, PaddingValues()) }
                         composable("database") {
                             DatabaseScreen(
@@ -414,6 +492,7 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                                 onOpenAiCache = { navController.navigate("aicache") },
                                 onOpenDocs = { navController.navigate("docs") },
                                 onOpenOps = { navController.navigate("ops") },
+                                onOpenSync = { navController.navigate("sync") { launchSingleTop = true } },
                             )
                         }
                         composable("docs") {
@@ -483,12 +562,19 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                 }
 
                 if (taskFeedback.title.isNotBlank() && !isFocusRoute) {
-                    GlassCard(
+                    androidx.compose.material3.Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(
+                                top = innerPadding.calculateTopPadding() + 8.dp,
+                                start = 12.dp,
+                                end = 12.dp,
+                            )
                             .align(androidx.compose.ui.Alignment.TopCenter),
-                        elevation = 0.dp,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 6.dp,
+                        border = androidx.compose.foundation.BorderStroke(0.5.dp, Color(0xFFD1D1D6)),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -516,7 +602,7 @@ fun PlanktonApp(viewModel: MainViewModel = viewModel()) {
                                 }
                             }
                             if (!taskFeedback.running) {
-                                TextButton(onClick = { viewModel.clearTaskFeedback() }) { Text("关闭") }
+                                TextButton(onClick = { importExportViewModel.clearTaskFeedback() }) { Text("关闭") }
                             }
                         }
                     }

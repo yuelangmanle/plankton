@@ -87,6 +87,21 @@ suspend fun importDatasetFromTable1Excel(
     uri: Uri,
     defaultVOrigL: Double,
 ): Dataset = withContext(Dispatchers.IO) {
+    val strictResult = runCatching {
+        importDatasetFromTable1ExcelStrict(contentResolver, uri, defaultVOrigL)
+    }
+    if (strictResult.isSuccess) return@withContext strictResult.getOrThrow()
+    // 兼容不规范的表1文件：自动回退到智能导入器
+    val smart = runCatching { importDatasetSmart(contentResolver, uri, defaultVOrigL) }
+    if (smart.isSuccess) return@withContext smart.getOrThrow().dataset
+    throw (strictResult.exceptionOrNull() ?: IllegalArgumentException("无法解析表1文件"))
+}
+
+private suspend fun importDatasetFromTable1ExcelStrict(
+    contentResolver: ContentResolver,
+    uri: Uri,
+    defaultVOrigL: Double,
+): Dataset = withContext(Dispatchers.IO) {
     contentResolver.openInputStream(uri)?.use { input ->
         val wb = WorkbookFactory.create(input)
         try {

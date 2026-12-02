@@ -3,17 +3,16 @@ package com.plankton.one102.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
@@ -34,7 +33,6 @@ import com.plankton.one102.ui.theme.GlassBorder
 import com.plankton.one102.ui.theme.GlassGradient1
 import com.plankton.one102.ui.theme.GlassShadow
 import com.plankton.one102.ui.theme.LocalDensityTokens
-import com.plankton.one102.ui.theme.LocalDesignTokens
 
 data class GlassPrefs(
     val enabled: Boolean,
@@ -47,7 +45,7 @@ val LocalGlassPrefs = staticCompositionLocalOf { GlassPrefs(enabled = true, blur
 @Composable
 fun GlassBackground(
     modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit
+    content: @Composable BoxScope.() -> Unit,
 ) {
     val prefs = LocalGlassPrefs.current
     val baseBrush: Brush = if (prefs.enabled) {
@@ -58,14 +56,16 @@ fun GlassBackground(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(baseBrush)
+            .background(baseBrush),
     ) {
-        // The background deliberately stays a single opaque draw pass. Older vendor GPU
-        // renderers can turn full-screen transparent/blur layers into an opaque white sheet.
         content()
     }
 }
 
+/**
+ * iOS Inset Grouped 风格圆角分组容器：
+ * 纯白实底保证文字高对比度，0.5dp 极细描边 + 极浅漫射阴影提供克制的层次感。
+ */
 @Composable
 fun GlassCard(
     modifier: Modifier = Modifier,
@@ -73,16 +73,16 @@ fun GlassCard(
     blurEnabled: Boolean = LocalGlassPrefs.current.blur,
     shape: Shape = RoundedCornerShape(LocalDensityTokens.current.cardCorner),
     elevation: Dp = LocalDensityTokens.current.cardElevation,
-    content: @Composable ColumnScope.() -> Unit
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    val designTokens = LocalDesignTokens.current
     if (glassEnabled) {
-        val shadowModifier = if (elevation > 0.dp) {
+        val softElevation = elevation.coerceAtMost(2.dp)
+        val shadowModifier = if (softElevation > 0.dp) {
             Modifier.shadow(
-                elevation,
-                shape,
-                spotColor = designTokens.cardShadowColor,
-                ambientColor = designTokens.cardShadowColor,
+                elevation = softElevation,
+                shape = shape,
+                spotColor = GlassShadow,
+                ambientColor = GlassShadow,
             )
         } else {
             Modifier
@@ -91,22 +91,19 @@ fun GlassCard(
             modifier = modifier
                 .then(shadowModifier)
                 .clip(shape)
-                // Keep cards opaque as well: this avoids a second transparent composition
-                // layer while retaining the soft, light visual hierarchy.
-                .background(if (blurEnabled) Color(0xFFFAFCFE) else MaterialTheme.colorScheme.surface)
-                .border(1.dp, designTokens.cardBorderColor, shape)
+                .background(if (blurEnabled) Color.White else MaterialTheme.colorScheme.surface)
+                .border(0.5.dp, GlassBorder, shape),
         ) {
             Column {
                 content()
             }
         }
     } else {
-        // Fallback to standard Material Card
         Card(
             modifier = modifier,
             shape = shape,
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            elevation = CardDefaults.cardElevation(defaultElevation = elevation),
+            elevation = CardDefaults.cardElevation(defaultElevation = elevation.coerceAtMost(1.dp)),
         ) {
             content()
         }
@@ -117,15 +114,21 @@ fun GlassCard(
 fun GlassContent(
     visible: Boolean,
     modifier: Modifier = Modifier,
-    content: @Composable () -> Unit
+    content: @Composable () -> Unit,
 ) {
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(animationSpec = spring(stiffness = Spring.StiffnessLow)) +
-                scaleIn(initialScale = 0.95f, animationSpec = spring(stiffness = Spring.StiffnessLow)),
-        exit = fadeOut(animationSpec = spring(stiffness = Spring.StiffnessLow)) +
-                scaleOut(targetScale = 0.95f, animationSpec = spring(stiffness = Spring.StiffnessLow)),
-        modifier = modifier
+        enter = expandVertically(
+            animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+        ) + fadeIn(
+            animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+        ),
+        exit = shrinkVertically(
+            animationSpec = spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium),
+        ) + fadeOut(
+            animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        ),
+        modifier = modifier,
     ) {
         content()
     }

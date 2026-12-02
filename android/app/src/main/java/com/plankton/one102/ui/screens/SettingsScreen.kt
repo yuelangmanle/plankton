@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -130,6 +131,7 @@ fun SettingsScreen(
     onOpenAiCache: () -> Unit = {},
     onOpenDocs: () -> Unit = {},
     onOpenOps: () -> Unit = {},
+    onOpenSync: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val hostActivity = context as? Activity
@@ -152,9 +154,9 @@ fun SettingsScreen(
     var profileDeleteTarget by remember { mutableStateOf<ApiProfile?>(null) }
     var providerPickerOpen by remember { mutableStateOf(false) }
     var providerRiskPreset by remember { mutableStateOf<ApiProviderPreset?>(null) }
-    var changelogExpanded by remember { mutableStateOf(false) }
-    var advancedTab by remember { mutableStateOf(AdvancedSettingsTab.ApiAi) }
-    var apiRole by remember { mutableStateOf(QuickApiTarget.Api1) }
+    var changelogExpanded by rememberSaveable { mutableStateOf(false) }
+    // 修复：持久化当前高级设置分组，进入别名/缓存/文档/工具箱等二级页面返回后不再跳回 API/AI
+    var advancedTab by rememberSaveable { mutableStateOf(AdvancedSettingsTab.ApiAi) }
     var updateChecking by remember { mutableStateOf(false) }
     var updateStatus by remember { mutableStateOf<String?>(null) }
     var availableRelease by remember { mutableStateOf<GitHubReleaseInfo?>(null) }
@@ -269,15 +271,20 @@ fun SettingsScreen(
             }
             
             GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("视觉效果", style = MaterialTheme.typography.titleMedium)
-                    
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                     ) {
-                        Text("启用毛玻璃效果", style = MaterialTheme.typography.bodyMedium)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("界面卡片质感", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "开启为 iOS 浅灰渐变底 + 柔和圆角分组卡片；关闭为极简纯白平面风格。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Switch(
                             checked = settings.glassEffectEnabled,
                             onCheckedChange = { v ->
@@ -287,29 +294,6 @@ fun SettingsScreen(
                             },
                         )
                     }
-
-                    Text(
-                        "跨设备兼容模式已启用：运行时高斯模糊和半透明全屏图层已停用，避免部分机型出现白色遮挡。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                    )
-
-                    Text(
-                        "底栏色彩强度：${(draft.glassOpacity.coerceIn(0.5f, 1.5f) * 100).toInt()}%",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                    )
-                    Slider(
-                        enabled = settings.glassEffectEnabled,
-                        value = draft.glassOpacity.coerceIn(0.5f, 1.5f),
-                        onValueChange = { v -> draft = draft.copy(glassOpacity = v) },
-                        onValueChangeFinished = {
-                            viewModel.saveSettings(
-                                settings.copy(glassOpacity = draft.glassOpacity.coerceIn(0.5f, 1.5f)),
-                            )
-                        },
-                        valueRange = 0.5f..1.5f,
-                    )
                 }
             }
 
@@ -398,193 +382,35 @@ fun SettingsScreen(
             }
             if (advancedTab == AdvancedSettingsTab.ApiAi) {
                 ApiCenterSection(settings = settings, viewModel = viewModel)
-            }
-            // Kept temporarily for settings migration compatibility; all runtime UI uses ApiCenterSection.
-            if (advancedTab == AdvancedSettingsTab.ApiAi && false) {
-                val roleLabel = apiRole.label()
-                val roleFallback = apiRole.fallbackName()
-                val roleConfig = when (apiRole) {
-                    QuickApiTarget.Api1 -> draft.api1
-                    QuickApiTarget.Api2 -> draft.api2
-                    QuickApiTarget.ImageApi -> draft.imageApi
-                }
-                Text("当前工作角色", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "先选这次任务使用的角色，再编辑或应用一个服务配置。API1、API2 和图片识别不会互相误改。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    listOf(
-                        QuickApiTarget.Api1 to "API1",
-                        QuickApiTarget.Api2 to "API2",
-                        QuickApiTarget.ImageApi to "图片识别",
-                    ).forEach { (role, label) ->
-                        if (role == apiRole) {
-                            Button(onClick = { apiRole = role }, modifier = Modifier.weight(1f)) { Text(label) }
-                        } else {
-                            OutlinedButton(onClick = { apiRole = role }, modifier = Modifier.weight(1f)) { Text(label) }
-                        }
-                    }
-                }
-                ApiBlock(
-                    title = roleLabel,
-                    hint = when (apiRole) {
-                        QuickApiTarget.Api1 -> "主接口：问答、补齐和普通 AI 任务。"
-                        QuickApiTarget.Api2 -> "复核接口：双 API 或手动切换时使用。"
-                        QuickApiTarget.ImageApi -> "图片识别接口：用于单图和多图识别。"
-                    },
-                    value = roleConfig,
-                    onChange = { next ->
-                        dirty = true
-                        draft = when (apiRole) {
-                            QuickApiTarget.Api1 -> draft.copy(api1 = next)
-                            QuickApiTarget.Api2 -> draft.copy(api2 = next)
-                            QuickApiTarget.ImageApi -> draft.copy(imageApi = next)
-                        }
-                    },
-                )
-                Button(
-                    onClick = {
-                        val nextSettings = when (apiRole) {
-                            QuickApiTarget.Api1 -> settings.copy(api1 = roleConfig)
-                            QuickApiTarget.Api2 -> settings.copy(api2 = roleConfig)
-                            QuickApiTarget.ImageApi -> settings.copy(imageApi = roleConfig)
-                        }
-                        viewModel.saveSettings(nextSettings)
-                        message = "$roleLabel 已保存"
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("保存 $roleLabel") }
-
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("AI 功能入口", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "用于离线使用或演示场景。开启后会隐藏 AI 相关入口，并临时关闭 AI 辅助。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("服务配置库", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "保存服务连接和模型选择。列表中的配置不会自动接管当前角色，必须点击“应用到 $roleLabel”。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    profileDraft = ApiProfileDraft.fromConfig(roleConfig)
-                                    profileEditorOpen = true
+                            Text("隐藏 AI 功能入口", style = MaterialTheme.typography.bodyMedium)
+                            Switch(
+                                checked = settings.aiUiHidden,
+                                onCheckedChange = { v ->
+                                    val next = settings.copy(
+                                        aiUiHidden = v,
+                                        aiAssistantEnabled = if (v) false else settings.aiAssistantEnabled,
+                                    )
+                                    viewModel.saveSettings(next)
+                                    draft = draft.copy(aiUiHidden = v, aiAssistantEnabled = next.aiAssistantEnabled)
+                                    message = if (v) "已隐藏 AI 功能入口" else "已显示 AI 功能入口"
                                 },
-                            ) { Text("保存当前") }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                            Button(onClick = { providerPickerOpen = true }, modifier = Modifier.weight(1f)) { Text("添加服务") }
-                            OutlinedButton(
-                                onClick = {
-                                    profileDraft = ApiProfileDraft()
-                                    profileEditorOpen = true
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) { Text("自定义") }
-                        }
-                        if (draft.apiProfiles.isEmpty()) {
-                            Text(
-                                "还没有服务配置。先添加 MiMo、DeepSeek 或自定义 OpenAI 兼容服务。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                             )
-                        } else {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                draft.apiProfiles.forEachIndexed { index, profile ->
-                                    if (index > 0) HorizontalDivider()
-                                    val usedRoles = buildList {
-                                        if (draft.api1.matchesProfile(profile)) add("API1")
-                                        if (draft.api2.matchesProfile(profile)) add("API2")
-                                        if (draft.imageApi.matchesProfile(profile)) add("图片识别")
-                                    }
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                                    ) {
-                                        Text(profile.name.ifBlank { "未命名配置" }, style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            "${profile.model.ifBlank { "未选择模型" }} · ${profile.baseUrl.ifBlank { "未填写地址" }}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (usedRoles.isNotEmpty()) {
-                                            Text("当前已用于：${usedRoles.joinToString(" / ")}", style = MaterialTheme.typography.bodySmall)
-                                        }
-                                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                                            Button(
-                                                onClick = {
-                                                    val next = profile.toConfig(nameFallback = roleFallback)
-                                                    val nextDraft = when (apiRole) {
-                                                        QuickApiTarget.Api1 -> draft.copy(api1 = next)
-                                                        QuickApiTarget.Api2 -> draft.copy(api2 = next)
-                                                        QuickApiTarget.ImageApi -> draft.copy(imageApi = next)
-                                                    }
-                                                    draft = nextDraft
-                                                    viewModel.saveSettings(
-                                                        when (apiRole) {
-                                                            QuickApiTarget.Api1 -> settings.copy(api1 = next)
-                                                            QuickApiTarget.Api2 -> settings.copy(api2 = next)
-                                                            QuickApiTarget.ImageApi -> settings.copy(imageApi = next)
-                                                        },
-                                                    )
-                                                    message = "已应用到 $roleLabel"
-                                                },
-                                                modifier = Modifier.weight(1f),
-                                            ) { Text("应用到 $roleLabel") }
-                                            IconButton(onClick = {
-                                                profileDraft = ApiProfileDraft.fromProfile(profile)
-                                                profileEditorOpen = true
-                                            }) { Icon(Icons.Outlined.Edit, contentDescription = "编辑配置") }
-                                            IconButton(onClick = { profileDeleteTarget = profile }) {
-                                                Icon(Icons.Outlined.Delete, contentDescription = "删除配置")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
-
-            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("AI 功能入口", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "用于离线使用或演示场景。开启后会隐藏 AI 相关入口，并临时关闭 AI 辅助。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                    ) {
-                        Text("隐藏 AI 功能入口", style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = settings.aiUiHidden,
-                            onCheckedChange = { v ->
-                                val next = settings.copy(
-                                    aiUiHidden = v,
-                                    aiAssistantEnabled = if (v) false else settings.aiAssistantEnabled,
-                                )
-                                viewModel.saveSettings(next)
-                                draft = draft.copy(aiUiHidden = v, aiAssistantEnabled = next.aiAssistantEnabled)
-                                message = if (v) "已隐藏 AI 功能入口" else "已显示 AI 功能入口"
-                            },
-                        )
-                    }
-                }
-            }
-
             }
 
             if (advancedTab == AdvancedSettingsTab.DataOps) {
@@ -851,6 +677,17 @@ fun SettingsScreen(
             if (advancedTab == AdvancedSettingsTab.DataOps) {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("双机数据同步中心", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "在两台手机间通过局域网 Wi-Fi、个人热点或蓝牙离线同步数据集、分类库、别名库与平均湿重（含自定义库），支持选择性勾选与冲突人工抉择。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                    )
+                    Button(onClick = onOpenSync, modifier = Modifier.fillMaxWidth()) { Text("打开数据同步中心") }
+                }
+            }
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("数据与缓存", style = MaterialTheme.typography.titleMedium)
                     val showAiCache = !settings.aiUiHidden
                     Text(
@@ -918,11 +755,11 @@ fun SettingsScreen(
                     TextButton(
                         onClick = {
                             runCatching { uriHandler.openUri(PROJECT_REPOSITORY_URL) }
-                                .onFailure { message = "Open link failed: ${it.message}" }
+                                .onFailure { message = "打开链接失败：${it.message}" }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Open GitHub Project")
+                        Text("打开 GitHub 项目主页")
                     }
                 }
             }
@@ -994,13 +831,13 @@ fun SettingsScreen(
 
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("效率/架构优化中心", style = MaterialTheme.typography.titleMedium)
+                    Text("效率工具箱", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "集中入口：导入模板中心、异常数据工作台、现场录入模式、语音指令宏、导出任务中心、数据质量趋势。",
+                        "集中管理数据质检修复、常用快捷指令、现场录入防误触、数据库 Excel 导入列映射与导出快照记录。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
                     )
-                    OutlinedButton(onClick = onOpenOps, modifier = Modifier.fillMaxWidth()) { Text("打开运营中心") }
+                    OutlinedButton(onClick = onOpenOps, modifier = Modifier.fillMaxWidth()) { Text("打开效率工具箱") }
                 }
             }
 
@@ -1505,19 +1342,6 @@ private fun GuideDialog(onClose: () -> Unit) {
                                 "提示：想看某个点位的完整计算过程，可到“助手 → 点位追溯”生成可复制的逐步说明。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.8f),
-                            )
-                        }
-                        item { Text("五、全局助手与询问 AI", style = MaterialTheme.typography.titleMedium) }
-                        item {
-                            Text(
-                                "全局助手支持“功能操作 + 询问”：可打开设置/导出/助手等页面，检测 API、触发 AI 分析当前数据、生成点位追溯，并可一键导出表1/表2。",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        item {
-                            Text(
-                                "询问功能会结合当前数据集、内置数据库以及项目书/更新日志，回答“怎么用/做了什么/迭代情况”等问题；与助手页的“询问 AI”共享能力与结果。",
-                                style = MaterialTheme.typography.bodySmall,
                             )
                         }
                     }

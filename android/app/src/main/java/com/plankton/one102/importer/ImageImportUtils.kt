@@ -9,7 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
-private const val DEFAULT_MAX_SIZE = 2600
+private const val DEFAULT_MAX_SIZE = 3072
 private const val DEFAULT_JPEG_QUALITY = 92
 
 private fun scaleBitmap(src: Bitmap, maxSize: Int): Bitmap {

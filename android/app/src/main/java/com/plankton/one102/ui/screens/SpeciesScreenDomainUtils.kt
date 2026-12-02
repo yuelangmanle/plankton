@@ -22,34 +22,15 @@ internal data class NameMatchResult(
     val score: Double? = null,
 )
 
+/**
+ * 现代对话模型大多已迭代支持多模态视觉输入，不再通过过时的模型名白名单锁死图片识别。
+ * 仅排除明显的非对话专用模型（如 embedding / rerank / whisper / tts），其余模型一律允许尝试图片识别，
+ * 由服务端真实返回决定是否支持。
+ */
 internal fun isVisionModel(model: String, baseUrl: String? = null): Boolean {
     val m = model.trim().lowercase()
     if (m.isBlank()) return false
-    val host = baseUrl?.trim()?.lowercase().orEmpty()
-    if (host.contains("xiaomimimo.com")) return true
-    if (m.contains("mimo")) return true
-    val keywords = listOf(
-        "qwen-vl",
-        "qwen2-vl",
-        "qwen3-vl",
-        "glm-4v",
-        "gpt-4o",
-        "gpt-4o-mini",
-        "gpt-4-vision",
-        "gpt-4v",
-        "gemini",
-        "claude-3",
-        "pixtral",
-        "llava",
-        "internvl",
-        "cogvl",
-        "yi-vl",
-        "phi-3-vision",
-        "qvq",
-        "vision",
-    )
-    if (keywords.any { m.contains(it) }) return true
-    return Regex("(^|[-_/])vl($|[-_/])").containsMatchIn(m)
+    return !com.plankton.one102.domain.isLikelyNonChatModel(m)
 }
 
 internal fun isVisionUnsupportedError(message: String?): Boolean {
@@ -179,7 +160,7 @@ internal fun isLikelyInvalidScribble(nameRaw: String, rawLine: String?): Boolean
     val normalized = text.replace(" ", "")
     if (Regex("""^[xX×\-\_—~]{2,}$""").matches(normalized)) return true
     if (Regex("""^[?？]{2,}$""").matches(normalized)) return true
-    val strikeTokens = listOf("划掉", "涂掉", "作废", "删除", "无效", "作废")
+    val strikeTokens = listOf("划掉", "涂掉", "作废", "删除", "无效")
     if (strikeTokens.any { normalized.contains(it) }) return true
     val strikeCount = normalized.count { it == '×' || it == 'x' || it == 'X' }
     if (strikeCount >= 2 && !normalized.any { it.isDigit() }) return true

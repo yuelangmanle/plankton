@@ -50,7 +50,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun observeRefreshMode() {
-        val prefs = AppPreferences(applicationContext)
+        val prefs = (application as PlanktonApplication).preferences
         var lastMode: DisplayRefreshMode? = null
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {

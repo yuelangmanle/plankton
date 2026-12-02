@@ -2,26 +2,27 @@ package com.plankton.one102.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,34 +31,43 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.plankton.one102.data.api.ChatCompletionClient
 import com.plankton.one102.domain.ApiCapability
 import com.plankton.one102.domain.ApiConnection
+import com.plankton.one102.domain.ApiProviderGroup
+import com.plankton.one102.domain.ApiProviderPresets
 import com.plankton.one102.domain.ApiRoute
 import com.plankton.one102.domain.ApiRouteMode
 import com.plankton.one102.domain.ApiTaskType
 import com.plankton.one102.domain.Settings
 import com.plankton.one102.domain.apiConnectionsCompat
 import com.plankton.one102.domain.apiRoutesCompat
+import com.plankton.one102.domain.isInsecurePlainHttpUrl
+import com.plankton.one102.domain.isMimoTokenPlanUrl
 import com.plankton.one102.domain.label
 import com.plankton.one102.domain.migratedApiCenter
-import com.plankton.one102.domain.nowIso
 import com.plankton.one102.domain.newId
-import com.plankton.one102.domain.toConfig
-import com.plankton.one102.domain.ApiProviderPresets
-import com.plankton.one102.domain.ApiProviderGroup
-import com.plankton.one102.domain.isMimoTokenPlanUrl
+import com.plankton.one102.domain.nowIso
 import com.plankton.one102.domain.recommendedModel
 import com.plankton.one102.domain.stableModelIds
 import com.plankton.one102.domain.suggestedCapabilities
+import com.plankton.one102.domain.toConfig
 import com.plankton.one102.ui.MainViewModel
 import com.plankton.one102.ui.components.GlassCard
+import com.plankton.one102.ui.components.GlassContent
+import com.plankton.one102.ui.components.IosHairlineDivider
+import com.plankton.one102.ui.components.IosSegmentedControl
 import kotlinx.coroutines.launch
 
 @Composable
@@ -68,6 +78,7 @@ fun ApiCenterSection(
     val canonical = settings.migratedApiCenter()
     val connections = canonical.apiConnectionsCompat()
     val routes = canonical.apiRoutesCompat()
+    var activeTab by rememberSaveable { mutableStateOf(0) } // 0=快速配置, 1=任务路由, 2=监控统计
     var editingConnection by remember { mutableStateOf<ApiConnection?>(null) }
     var creatingConnection by remember { mutableStateOf(false) }
     var editingRoute by remember { mutableStateOf<ApiRoute?>(null) }
@@ -78,14 +89,13 @@ fun ApiCenterSection(
     }
 
     fun save(next: Settings) = viewModel.saveSettings(next.migratedApiCenter())
+
     fun replaceConnection(next: ApiConnection) {
         val updated = canonical.apiConnections.toMutableList()
         val index = updated.indexOfFirst { it.id == next.id }
         if (index >= 0) updated[index] = next else updated += next
         val routesWithDefault = canonical.apiRoutesCompat().map { route ->
-            val supportsTask = route.task != ApiTaskType.ImageRecognition || ApiCapability.Vision in next.capabilities
             when {
-                !supportsTask -> route
                 route.primaryConnectionId == null -> route.copy(primaryConnectionId = next.id)
                 index < 0 && route.mode == ApiRouteMode.Automatic && route.fallbackConnectionId == null && route.primaryConnectionId != next.id -> {
                     route.copy(fallbackConnectionId = next.id)
@@ -95,6 +105,48 @@ fun ApiCenterSection(
         }
         save(canonical.copy(apiConnections = updated, apiRoutes = routesWithDefault))
     }
+
+    fun cloneConnection(src: ApiConnection) {
+        val copy = src.copy(
+            id = newId(),
+            name = "${src.name.ifBlank { "服务" }} 副本",
+            lastHealthOk = null,
+            lastHealthMessage = null,
+            lastLatencyMs = null,
+            lastCheckedAt = null,
+        )
+        editingConnection = copy
+    }
+
+    fun sortConnectionsByLatency() {
+        val sorted = connections.sortedWith(
+            compareBy<ApiConnection>(
+                {
+                    when (it.lastHealthOk) {
+                        true -> 0
+                        null -> 1
+                        false -> 2
+                    }
+                },
+                { it.lastLatencyMs ?: Long.MAX_VALUE },
+                { it.name },
+            ),
+        )
+        save(canonical.copy(apiConnections = sorted))
+    }
+
+    fun assignConnectionToAllTasks(connectionId: String) {
+        val updatedRoutes = ApiTaskType.entries.map { task ->
+            val existing = routes.firstOrNull { it.task == task } ?: ApiRoute(task = task)
+            existing.copy(
+                primaryConnectionId = connectionId,
+                fallbackConnectionId = existing.fallbackConnectionId.takeUnless { it == connectionId },
+                secondaryConnectionId = existing.secondaryConnectionId.takeUnless { it == connectionId },
+            )
+        }
+        save(canonical.copy(apiRoutes = updatedRoutes))
+    }
+
     fun replaceRoute(next: ApiRoute) {
         val updated = canonical.apiRoutes.filterNot { it.task == next.task } + next
         save(canonical.copy(apiRoutes = updated))
@@ -116,43 +168,166 @@ fun ApiCenterSection(
         save(canonical.copy(apiConnections = updated, apiRoutes = routesWithDefault))
     }
 
+    val dominantPrimaryId = remember(routes) {
+        routes.mapNotNull { it.primaryConnectionId }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+    }
+
     GlassCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("API 中心", style = MaterialTheme.typography.titleLarge)
-            Text(
-                "服务连接、任务路由和调用记录分开管理。普通任务默认只调用一个服务；双 API 只用于你明确开启的核对任务。",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+            IosSegmentedControl(
+                options = listOf("快速配置", "任务路由", "监控统计"),
+                selectedIndex = activeTab,
+                onSelected = { activeTab = it },
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(onClick = { creatingConnection = true }, modifier = Modifier.weight(1f)) { Text("添加服务") }
-                OutlinedButton(
-                    onClick = { connections.forEach { viewModel.checkSavedApiConnection(it.id) } },
-                    enabled = connections.isNotEmpty(),
-                    modifier = Modifier.weight(1f),
-                ) { Text("检测全部") }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("隐私脱敏网关", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (canonical.privacyMaskingEnabled) {
+                            "已开启：向云端 AI 发送内容前自动替换水体、点位与地理名称，返回后无损还原。"
+                        } else {
+                            "已关闭：原样发送真实水体与点位名称给云端 AI（涉密项目可随时开启）。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = canonical.privacyMaskingEnabled,
+                    onCheckedChange = { enabled -> save(canonical.copy(privacyMaskingEnabled = enabled)) },
+                )
+            }
+
+            if (connections.isNotEmpty()) {
+                Text(
+                    "一键切换全局主服务（点选即同步至全部 6 项任务）：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    connections.forEach { conn ->
+                        val isGlobal = conn.id == dominantPrimaryId && routes.all { it.primaryConnectionId == conn.id }
+                        Surface(
+                            modifier = Modifier.clickable { assignConnectionToAllTasks(conn.id) },
+                            shape = MaterialTheme.shapes.large,
+                            border = BorderStroke(
+                                width = if (isGlobal) 1.5.dp else 0.5.dp,
+                                color = if (isGlobal) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            ),
+                            color = if (isGlobal) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                        ) {
+                            val latencyTag = conn.lastLatencyMs?.takeIf { conn.lastHealthOk == true }?.let { " · ${it}ms" }.orEmpty()
+                            Text(
+                                "${if (isGlobal) "✓ " else ""}${conn.name.ifBlank { "未命名" }}$latencyTag",
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isGlobal) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
-    ApilotInteropCard(settings = canonical, onImport = ::importApilotConnection)
+    if (activeTab == 0) {
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = { creatingConnection = true },
+                        modifier = Modifier.weight(1.1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) { Text("＋ 添加服务") }
+                    OutlinedButton(
+                        onClick = { connections.forEach { viewModel.checkSavedApiConnection(it.id) } },
+                        enabled = connections.isNotEmpty(),
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) { Text("全部测速") }
+                    OutlinedButton(
+                        onClick = ::sortConnectionsByLatency,
+                        enabled = connections.size >= 2,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) { Text("按延迟排序") }
+                }
 
-    GlassCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            Text("当前任务路由", style = MaterialTheme.typography.titleMedium)
-            ApiTaskType.entries.forEachIndexed { index, task ->
-                if (index > 0) HorizontalDivider()
-                val route = routes.firstOrNull { it.task == task } ?: ApiRoute(task = task)
-                val primary = connections.firstOrNull { it.id == route.primaryConnectionId }
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                if (connections.isEmpty()) {
+                    Text(
+                        "尚未添加服务。点击“＋ 添加服务”，选好厂商与模型后即可自动分配到全部任务。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                connections.forEachIndexed { index, connection ->
+                    if (index > 0) IosHairlineDivider()
+                    val assignedCount = routes.count { it.primaryConnectionId == connection.id }
+                    ConnectionRow(
+                        connection = connection,
+                        assignedCount = assignedCount,
+                        onTest = { viewModel.checkSavedApiConnection(connection.id) },
+                        onClone = { cloneConnection(connection) },
+                        onSetDefaultAll = { assignConnectionToAllTasks(connection.id) },
+                        onEdit = { editingConnection = connection },
+                        onDelete = { deleteTarget = connection },
+                    )
+                }
+            }
+        }
+
+        ApilotInteropCard(settings = canonical, onImport = ::importApilotConnection)
+    }
+
+    if (activeTab == 1) {
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("主服务故障时自动切备用", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "仅在超时、限流(429)或 5xx 时切换，鉴权与模型错误不静默切换。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = canonical.apiAutoFallbackEnabled,
+                        onCheckedChange = { enabled -> save(canonical.copy(apiAutoFallbackEnabled = enabled)) },
+                    )
+                }
+                IosHairlineDivider()
+                Text("精细任务路由（可为识图/报告单独指定模型）", style = MaterialTheme.typography.titleSmall)
+                ApiTaskType.entries.forEachIndexed { index, task ->
+                    if (index > 0) IosHairlineDivider()
+                    val route = routes.firstOrNull { it.task == task } ?: ApiRoute(task = task)
+                    val primary = connections.firstOrNull { it.id == route.primaryConnectionId }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(task.label(), style = MaterialTheme.typography.titleSmall)
-                            val source = primary?.let { "${it.name.ifBlank { "未命名服务" }} / ${it.selectedModel.ifBlank { "未选模型" }}" } ?: "尚未分配服务"
+                            val source = primary?.let { "${it.name.ifBlank { "未命名" }} / ${it.selectedModel.ifBlank { "未选模型" }}" } ?: "尚未分配服务"
                             Text(
                                 "${route.mode.label()} · $source",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -164,38 +339,56 @@ fun ApiCenterSection(
         }
     }
 
-    GlassCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("服务连接", style = MaterialTheme.typography.titleMedium)
-            if (connections.isEmpty()) {
-                Text("添加一个服务后即可为普通问答、批量解析、图片识别和报告分配路由。", style = MaterialTheme.typography.bodySmall)
-            }
-            connections.forEachIndexed { index, connection ->
-                if (index > 0) HorizontalDivider()
-                ConnectionRow(
-                    connection = connection,
-                    onTest = { viewModel.checkSavedApiConnection(connection.id) },
-                    onEdit = { editingConnection = connection },
-                    onDelete = { deleteTarget = connection },
-                )
+    if (activeTab == 2) {
+        val records = canonical.apiInvocationRecords
+        val statsByModel = remember(records) {
+            records.groupBy { "${it.connectionName.ifBlank { "服务" }} / ${it.model.ifBlank { "模型" }}" }
+                .map { (key, list) ->
+                    val okCount = list.count { it.ok }
+                    val avgMs = list.mapNotNull { it.latencyMs }.takeIf { it.isNotEmpty() }?.average()?.toLong()
+                    val fallbackCount = list.count { it.fallbackUsed }
+                    Triple(key, "$okCount/${list.size} 成功（${(okCount * 100 / list.size.coerceAtLeast(1))}%）", "均值 ${avgMs?.let { "${it}ms" } ?: "—"} · 切备 $fallbackCount")
+                }
+                .sortedByDescending { it.first }
+        }
+
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("服务健康度与成功率看板", style = MaterialTheme.typography.titleMedium)
+                if (statsByModel.isEmpty()) {
+                    Text("尚无调用数据。使用 AI 功能后将自动汇总各模型成功率与平均耗时。", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    statsByModel.forEachIndexed { idx, (label, rate, timing) ->
+                        if (idx > 0) IosHairlineDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(label, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("$rate · $timing", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
             }
         }
-    }
 
-    GlassCard(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-            Text("最近调用", style = MaterialTheme.typography.titleMedium)
-            if (canonical.apiInvocationRecords.isEmpty()) {
-                Text("调用后会显示实际服务、模型、耗时和是否切换备用服务。", style = MaterialTheme.typography.bodySmall)
-            } else {
-                canonical.apiInvocationRecords.takeLast(8).asReversed().forEach { record ->
-                    Text(
-                        "${record.task.label()} · ${record.connectionName} / ${record.model} · ${if (record.ok) "成功" else "失败"}${record.latencyMs?.let { " · ${it}ms" }.orEmpty()}${if (record.fallbackUsed) " · 已切换备用" else ""}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (record.ok) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.error,
-                    )
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("最近调用明细（最多 20 条）", style = MaterialTheme.typography.titleMedium)
+                    if (records.isNotEmpty()) {
+                        TextButton(onClick = { save(canonical.copy(apiInvocationRecords = emptyList())) }) { Text("清除") }
+                    }
                 }
-                TextButton(onClick = { save(canonical.copy(apiInvocationRecords = emptyList())) }) { Text("清除记录") }
+                if (records.isEmpty()) {
+                    Text("暂无调用记录。", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    records.takeLast(20).asReversed().forEach { record ->
+                        val reason = if (!record.ok && record.message.isNotBlank()) "（${record.message.take(80)}）" else ""
+                        Text(
+                            "${record.task.label()} · ${record.connectionName} / ${record.model} · ${if (record.ok) "成功" else "失败"}${record.latencyMs?.let { " · ${it}ms" }.orEmpty()}${if (record.fallbackUsed) " · 已切备" else ""}$reason",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (record.ok) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
             }
         }
     }
@@ -243,7 +436,7 @@ fun ApiCenterSection(
                     }
                     save(canonical.copy(apiConnections = canonical.apiConnections.filterNot { it.id == target.id }, apiRoutes = routesWithoutTarget))
                     deleteTarget = null
-                }) { Text("删除") }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("取消") } },
         )
@@ -253,35 +446,54 @@ fun ApiCenterSection(
 @Composable
 private fun ConnectionRow(
     connection: ApiConnection,
+    assignedCount: Int,
     onTest: () -> Unit,
+    onClone: () -> Unit,
+    onSetDefaultAll: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(connection.name.ifBlank { "未命名服务" }, style = MaterialTheme.typography.titleSmall)
+        val badge = if (assignedCount > 0) "（已用于 $assignedCount 项任务）" else ""
+        Text("${connection.name.ifBlank { "未命名服务" }}$badge", style = MaterialTheme.typography.titleSmall)
         Text(
             "${connection.selectedModel.ifBlank { "未选择模型" }} · ${connection.baseUrl.ifBlank { "未填写地址" }}",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        val paramSummary = buildList {
+            connection.maxTokensOverride?.takeIf { it > 0 }?.let { add("上限 ${it} tok") }
+            if (connection.temperature > 0.0) add("温度 ${connection.temperature}")
+            if (connection.timeoutSec != 240) add("超时 ${connection.timeoutSec}s")
+        }.joinToString(" · ")
+        if (paramSummary.isNotBlank()) {
+            Text("自定义参数：$paramSummary", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
+        val healthColor = when (connection.lastHealthOk) {
+            true -> Color(0xFF34C759)
+            false -> MaterialTheme.colorScheme.error
+            null -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
         val health = when (connection.lastHealthOk) {
-            true -> "可用${connection.lastLatencyMs?.let { " · ${it}ms" }.orEmpty()}"
-            false -> "失败 · ${connection.lastHealthMessage.orEmpty()}"
-            null -> "尚未检测"
+            true -> "● 可用${connection.lastLatencyMs?.let { " · ${it}ms" }.orEmpty()}"
+            false -> "● 失败 · ${connection.lastHealthMessage.orEmpty()}"
+            null -> "○ 尚未测速"
         }
         Text(
             health,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (connection.lastHealthOk == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f),
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+            color = healthColor,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onTest) { Text("检测") }
-            OutlinedButton(onClick = onEdit) { Text("编辑") }
-            TextButton(onClick = onDelete) { Text("删除") }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            OutlinedButton(onClick = onTest, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) { Text("测速") }
+            OutlinedButton(onClick = onEdit, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) { Text("编辑") }
+            OutlinedButton(onClick = onClone, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) { Text("克隆") }
+            OutlinedButton(onClick = onSetDefaultAll, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) { Text("设为默认") }
+            TextButton(onClick = onDelete, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) { Text("删除", color = MaterialTheme.colorScheme.error) }
         }
     }
 }
@@ -301,8 +513,6 @@ private fun ApiConnectionEditorDialog(
     var baseUrl by remember(existing?.id) { mutableStateOf(existing?.baseUrl.orEmpty()) }
     var apiKey by remember(existing?.id) { mutableStateOf(existing?.apiKey.orEmpty()) }
     var model by remember(existing?.id) { mutableStateOf(existing?.selectedModel.orEmpty()) }
-    // The provider list is a one-edit-session snapshot.  Keeping it in Settings would allow a
-    // retired model to reappear as a selectable candidate after the provider removed it.
     var models by remember(existing?.id) { mutableStateOf(emptyList<String>()) }
     var loading by remember(existing?.id) { mutableStateOf(false) }
     var status by remember(existing?.id) { mutableStateOf<String?>(existing?.lastHealthMessage) }
@@ -312,6 +522,10 @@ private fun ApiConnectionEditorDialog(
     var revealKey by remember(existing?.id) { mutableStateOf(false) }
     var capabilities by remember(existing?.id) { mutableStateOf(existing?.capabilities.orEmpty()) }
     var capabilityVerifiedAt by remember(existing?.id) { mutableStateOf(existing?.capabilityVerifiedAt) }
+    var maxTokensText by remember(existing?.id) { mutableStateOf(existing?.maxTokensOverride?.toString().orEmpty()) }
+    var temperatureText by remember(existing?.id) { mutableStateOf(existing?.temperature?.takeIf { it > 0.0 }?.toString().orEmpty()) }
+    var timeoutSecText by remember(existing?.id) { mutableStateOf((existing?.timeoutSec ?: 240).toString()) }
+    var advancedParamsOpen by remember(existing?.id) { mutableStateOf(false) }
     var providerQuery by remember(existing?.id) { mutableStateOf("") }
     var modelPickerOpen by remember(existing?.id) { mutableStateOf(false) }
 
@@ -333,11 +547,14 @@ private fun ApiConnectionEditorDialog(
         lastLatencyMs = healthLatency,
         lastCheckedAt = checkedAt,
         riskAcknowledged = existing?.riskAcknowledged == true || !isMimoTokenPlanUrl(baseUrl),
+        maxTokensOverride = maxTokensText.trim().toIntOrNull()?.takeIf { it > 0 },
+        temperature = temperatureText.trim().toDoubleOrNull()?.coerceIn(0.0, 2.0) ?: 0.0,
+        timeoutSec = timeoutSecText.trim().toIntOrNull()?.coerceIn(30, 600) ?: 240,
     )
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "添加服务（$step / 3）" else "编辑服务") },
+        title = { Text(if (existing == null) "添加服务（$step / 2）" else "编辑服务") },
         text = {
             Column(
                 modifier = Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
@@ -345,7 +562,7 @@ private fun ApiConnectionEditorDialog(
             ) {
                 if (step == 1) {
                     Text("选择连接方案", style = MaterialTheme.typography.titleSmall)
-                    Text("模板只填入厂商和兼容地址，不固化模型名；模型始终从你的账号实时获取。", style = MaterialTheme.typography.bodySmall)
+                    Text("模板只填入厂商与兼容地址，不固化模型名；模型实时从你的账号获取。", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = providerQuery,
                         onValueChange = { providerQuery = it },
@@ -378,6 +595,13 @@ private fun ApiConnectionEditorDialog(
                 } else {
                     OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text("服务名称") })
                     OutlinedTextField(value = baseUrl, onValueChange = { baseUrl = it }, singleLine = true, label = { Text("Base URL（OpenAI 兼容）") })
+                    if (isInsecurePlainHttpUrl(baseUrl)) {
+                        Text(
+                            "安全提示：当前地址为明文 HTTP（非局域网），API Key 存在明文传输风险，建议改用 https://。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     OutlinedTextField(
                         value = apiKey,
                         onValueChange = { apiKey = it },
@@ -411,22 +635,29 @@ private fun ApiConnectionEditorDialog(
                                         model.isBlank() -> {
                                             val suggestion = recommendedModel(fetched, "")
                                             model = suggestion.orEmpty()
-                                            status = "${result.message}；已智能推荐：${suggestion ?: "无"}。可随时手动切换。"
+                                            status = "${result.message}；已智能推荐：${suggestion ?: "无"}。"
                                         }
-                                        else -> status = "${result.message}；当前手动模型不在返回列表中，已保留且未自动替换。"
+                                        else -> status = "${result.message}；保留当前手动模型。"
                                     }
                                     loading = false
                                 }
                             },
                             enabled = baseUrl.isNotBlank() && !loading,
                             modifier = Modifier.weight(1f),
-                        ) { Text(if (loading) "获取中…" else "获取并推荐") }
+                        ) { Text(if (loading) "获取中…" else "获取模型") }
                         OutlinedButton(
                             onClick = { modelPickerOpen = true },
                             enabled = models.isNotEmpty() && !loading,
                             modifier = Modifier.weight(1f),
-                        ) { Text("切换模型") }
+                        ) { Text("选择模型") }
                     }
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it },
+                        singleLine = true,
+                        label = { Text("模型名称") },
+                        placeholder = { Text("先获取模型，或直接手动填写") },
+                    )
                     OutlinedButton(
                         onClick = {
                             scope.launch {
@@ -440,49 +671,71 @@ private fun ApiConnectionEditorDialog(
                                 }
                                 healthLatency = (System.currentTimeMillis() - start).coerceAtLeast(0L)
                                 checkedAt = nowIso()
-                                status = result.message
+                                status = "${result.message}（${healthLatency}ms）"
                                 loading = false
                             }
                         },
                         enabled = baseUrl.isNotBlank() && model.isNotBlank() && !loading,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("测试连接") }
-                    OutlinedTextField(
-                        value = model,
-                        onValueChange = { model = it },
-                        singleLine = true,
-                        label = { Text("模型") },
-                        placeholder = { Text("先获取并智能推荐；也可手动填写") },
-                    )
+                    ) { Text("测试连接与延迟") }
                     status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                    if (step == 2) {
-                        Text("模型能力", style = MaterialTheme.typography.titleSmall)
-                        Text("连接测试成功后会自动确认“文本”。其余能力可采用智能建议；图片路由仍建议先以真实图片任务复核。", style = MaterialTheme.typography.bodySmall)
-                        val hints = suggestedCapabilities(model)
-                        if (hints.isNotEmpty()) {
-                            Text(
-                                "智能建议：${hints.joinToString("、") { it.label() }}（来自当前模型标识）",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+
+                    TextButton(
+                        onClick = { advancedParamsOpen = !advancedParamsOpen },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (advancedParamsOpen) "收起高级参数（Tokens / 温度 / 超时 / 能力）" else "展开高级参数（可选：Tokens / 温度 / 超时）") }
+
+                    GlassContent(visible = advancedParamsOpen) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = maxTokensText,
+                                onValueChange = { maxTokensText = it },
+                                singleLine = true,
+                                label = { Text("最大输出 Tokens（留空按任务默认最高 64K）") },
+                                placeholder = { Text("例如：16384 或 65536") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             )
-                            OutlinedButton(
-                                onClick = {
-                                    capabilities = capabilities + hints
-                                    capabilityVerifiedAt = nowIso()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text("一键采用智能建议") }
-                        }
-                        ApiCapability.entries.forEach { capability ->
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(capability.label())
-                                Switch(
-                                    checked = capability in capabilities,
-                                    onCheckedChange = { checked ->
-                                        capabilities = if (checked) capabilities + capability else capabilities - capability
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = temperatureText,
+                                    onValueChange = { temperatureText = it },
+                                    singleLine = true,
+                                    label = { Text("温度 (0~1)") },
+                                    placeholder = { Text("0.0") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = timeoutSecText,
+                                    onValueChange = { timeoutSecText = it },
+                                    singleLine = true,
+                                    label = { Text("超时 (秒)") },
+                                    placeholder = { Text("240") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            val hints = suggestedCapabilities(model)
+                            if (hints.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        capabilities = capabilities + hints
                                         capabilityVerifiedAt = nowIso()
                                     },
-                                )
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text("一键标记推荐能力（${hints.joinToString("/") { it.label() }}）") }
+                            }
+                            ApiCapability.entries.forEach { capability ->
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(capability.label(), style = MaterialTheme.typography.bodySmall)
+                                    Switch(
+                                        checked = capability in capabilities,
+                                        onCheckedChange = { checked ->
+                                            capabilities = if (checked) capabilities + capability else capabilities - capability
+                                            capabilityVerifiedAt = nowIso()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -491,7 +744,6 @@ private fun ApiConnectionEditorDialog(
         },
         confirmButton = {
             Row {
-                if (step == 1) TextButton(onClick = onDismiss) { Text("取消") }
                 if (step == 2 && existing == null) TextButton(onClick = { step = 1 }) { Text("上一步") }
                 TextButton(onClick = { onSave(draft()) }, enabled = baseUrl.isNotBlank() && model.isNotBlank()) { Text("保存") }
             }
@@ -506,7 +758,7 @@ private fun ApiConnectionEditorDialog(
             onDismiss = { modelPickerOpen = false },
             onSelect = {
                 model = it
-                status = "已手动选择模型：$it"
+                status = "已选择模型：$it"
                 modelPickerOpen = false
             },
         )
@@ -528,18 +780,18 @@ private fun ModelPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("切换模型") },
+        title = { Text("选择模型") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "候选来自本次从当前账号获取的结果，已稳定排序且不会保存为本地预设。智能推荐：${recommendation ?: "无"}；不会因重新获取而覆盖手动选择。长按候选项可查看完整名称。",
+                    "智能推荐：${recommendation ?: "无"}。长按候选项可查看完整名称。",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     singleLine = true,
-                    label = { Text("搜索已获取的模型") },
+                    label = { Text("搜索模型") },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Column(
@@ -555,12 +807,12 @@ private fun ModelPickerDialog(
                                     onLongClick = { fullModelName = item },
                                 ),
                             shape = MaterialTheme.shapes.small,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
                             color = MaterialTheme.colorScheme.surface,
                         ) {
                             Text(
-                                if (item.equals(selected.trim(), ignoreCase = true)) "$item（当前）" else item,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 13.dp),
+                                if (item.equals(selected.trim(), ignoreCase = true)) "✓ $item" else item,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -594,30 +846,28 @@ private fun ApiRouteEditorDialog(
     var primary by remember(route.task) { mutableStateOf(route.primaryConnectionId) }
     var fallback by remember(route.task) { mutableStateOf(route.fallbackConnectionId) }
     var secondary by remember(route.task) { mutableStateOf(route.secondaryConnectionId) }
-    val eligible = if (route.task == ApiTaskType.ImageRecognition) {
-        connections.filter { ApiCapability.Vision in it.capabilities }
-    } else {
-        connections
-    }
+    val eligible = connections
     fun name(id: String?): String = connections.firstOrNull { it.id == id }?.name?.ifBlank { "未命名服务" } ?: "未分配"
+    fun optionLabel(c: ApiConnection): String {
+        val base = c.name.ifBlank { c.baseUrl }
+        val modelTag = c.selectedModel.takeIf { it.isNotBlank() }?.let { " / $it" }.orEmpty()
+        return "$base$modelTag"
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("${route.task.label()} 路由") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("自动切换只在超时、限流或 5xx 时使用备用服务；鉴权、地址、模型和能力错误不会静默切换。", style = MaterialTheme.typography.bodySmall)
+                Text("自动切换仅在超时、限流或 5xx 时使用备用服务。", style = MaterialTheme.typography.bodySmall)
                 RoutePicker("调用方式：${mode.label()}", ApiRouteMode.entries.map { it.label() to { mode = it } })
-                if (route.task == ApiTaskType.ImageRecognition && eligible.isEmpty()) {
-                    Text("图片识别只可分配给已验证图片能力的服务。请先在服务编辑页确认“图片”能力。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-                RoutePicker("主服务：${name(primary)}", eligible.map { it.name.ifBlank { it.baseUrl } to { primary = it.id } })
+                RoutePicker("主服务：${name(primary)}", eligible.map { optionLabel(it) to { primary = it.id } })
                 if (mode == ApiRouteMode.Automatic || mode == ApiRouteMode.Dual) {
-                    RoutePicker("备用服务：${name(fallback)}", eligible.filter { it.id != primary }.map { it.name.ifBlank { it.baseUrl } to { fallback = it.id } })
+                    RoutePicker("备用服务：${name(fallback)}", eligible.filter { it.id != primary }.map { optionLabel(it) to { fallback = it.id } })
                 }
                 if (mode == ApiRouteMode.Dual) {
-                    Text("双 API 会并行调用两个服务，可能增加费用和耗时。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    RoutePicker("第二服务：${name(secondary)}", eligible.filter { it.id != primary }.map { it.name.ifBlank { it.baseUrl } to { secondary = it.id } })
+                    Text("双 API 会并行调用两个服务，可能增加费用与耗时。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    RoutePicker("第二服务：${name(secondary)}", eligible.filter { it.id != primary }.map { optionLabel(it) to { secondary = it.id } })
                 }
             }
         },

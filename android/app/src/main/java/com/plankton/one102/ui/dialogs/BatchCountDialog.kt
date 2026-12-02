@@ -303,9 +303,9 @@ private fun buildBulkParsePrompt(
     speciesNames: List<String>,
     aliasMap: Map<String, String>,
 ): String {
-    val pointsPreview = pointLabels.take(160)
-    val speciesPreview = speciesNames.take(180)
-    val aliasPreview = aliasMap.entries.take(80)
+    val pointsPreview = pointLabels.take(500)
+    val speciesPreview = speciesNames.take(1000)
+    val aliasPreview = aliasMap.entries.take(300)
 
     val pointsText = if (pointsPreview.isEmpty()) "（无）" else pointsPreview.joinToString("、")
     val speciesText = if (speciesPreview.isEmpty()) "（无）" else speciesPreview.joinToString("、")
@@ -574,6 +574,18 @@ fun BatchCountDialog(
                                     )
                                 }
                             }
+                            is BatchCountCommand.AddPoint -> AiBulkAction(
+                                type = "point.add",
+                                point = cmd.pointToken,
+                                vc = cmd.vc,
+                                vo = cmd.vo,
+                            )
+                            is BatchCountCommand.UpdatePointVolume -> AiBulkAction(
+                                type = "point.update",
+                                point = cmd.pointToken,
+                                vc = cmd.vc,
+                                vo = cmd.vo,
+                            )
                         }
                     }
                     parseErrors.addAll(res.errors)
@@ -611,7 +623,7 @@ fun BatchCountDialog(
                         if (!apiConfigured(apiConfig)) {
                             return ApiParseResult(label = label, mode = mode, raw = null, parsed = null, error = "$label 未配置 Base URL / Model。")
                         }
-                        val raw = runCatching { client.call(apiConfig, prompt, maxTokens = 1400) }
+                        val raw = runCatching { client.call(apiConfig, prompt, maxTokens = 32768) }
                             .getOrElse { err ->
                                 return ApiParseResult(label = label, mode = mode, raw = null, parsed = null, error = "$label 调用失败：${err.message}")
                             }
@@ -688,6 +700,18 @@ fun BatchCountDialog(
                                         )
                                     }
                                 }
+                                is BatchCountCommand.AddPoint -> AiBulkAction(
+                                    type = "point.add",
+                                    point = cmd.pointToken,
+                                    vc = cmd.vc,
+                                    vo = cmd.vo,
+                                )
+                                is BatchCountCommand.UpdatePointVolume -> AiBulkAction(
+                                    type = "point.update",
+                                    point = cmd.pointToken,
+                                    vc = cmd.vc,
+                                    vo = cmd.vo,
+                                )
                             }
                         }
                         parseErrors.addAll(res.errors)
@@ -1450,7 +1474,7 @@ fun BatchCountDialog(
                 if (info != null) return info
             }
             val apiConfig = api ?: return null
-            val raw = runCatching { client.call(apiConfig, prompt, maxTokens = 650) }.getOrNull() ?: return null
+            val raw = runCatching { client.call(apiConfig, prompt, maxTokens = 4096) }.getOrNull() ?: return null
             val json = extractFinalSpeciesJson(raw) ?: return null
             val info = parseAiSpeciesInfo(json) ?: return null
             val tax = Taxonomy(

@@ -24,16 +24,20 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
 private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
-private const val DEFAULT_MAX_TOKENS = 900
+// 2026 年末主流云端模型普遍具备百万级上下文与大输出窗口，默认输出预算提升至 8192，长请求超时放宽至 5 分钟。
+private const val DEFAULT_MAX_TOKENS = 8192
 
 class ChatCompletionClient(
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .callTimeout(120, TimeUnit.SECONDS)
-        .build(),
+    private val httpClient: OkHttpClient = sharedHttpClient,
 ) {
+    companion object {
+        val sharedHttpClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(240, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(300, TimeUnit.SECONDS)
+            .build()
+    }
     private enum class VisionFormat {
         OpenAi,
         ImageField,
@@ -344,9 +348,18 @@ class ChatCompletionClient(
         }
     }
 
-    private suspend fun execute(request: Request): HttpResult {
+    private fun clientFor(timeoutSec: Int): OkHttpClient {
+        val clamped = timeoutSec.coerceIn(30, 600)
+        if (clamped == 240) return httpClient
+        return httpClient.newBuilder()
+            .readTimeout(clamped.toLong(), TimeUnit.SECONDS)
+            .callTimeout((clamped + 60).toLong(), TimeUnit.SECONDS)
+            .build()
+    }
+
+    private suspend fun execute(request: Request, timeoutSec: Int = 240): HttpResult {
         return withContext(Dispatchers.IO) {
-            httpClient.newCall(request).execute().use { res ->
+            clientFor(timeoutSec).newCall(request).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 HttpResult(code = res.code, message = res.message, raw = raw)
             }
@@ -511,11 +524,13 @@ class ChatCompletionClient(
         } else {
             listOf(ChatMessage(role = "user", content = prompt))
         }
+        val effectiveMaxTokens = (api.maxTokensOverride?.takeIf { it > 0 } ?: maxTokens)?.takeIf { it > 0 }
+        val effectiveTemp = api.temperature.takeIf { it.isFinite() }?.coerceIn(0.0, 2.0) ?: 0.0
         val reqBody = ChatCompletionRequest(
             model = model,
-            temperature = 0.0,
+            temperature = effectiveTemp,
             messages = messages,
-            maxTokens = maxTokens?.takeIf { it > 0 },
+            maxTokens = effectiveMaxTokens,
         )
         val body = AppJson.encodeToString(ChatCompletionRequest.serializer(), reqBody).toRequestBody(JSON_MEDIA)
         val requestBuilder = Request.Builder()
@@ -535,11 +550,13 @@ class ChatCompletionClient(
         maxTokens: Int?,
     ): Request {
         val completionUrl = resolveCompletionsUrl(api.baseUrl)
+        val effectiveMaxTokens = (api.maxTokensOverride?.takeIf { it > 0 } ?: maxTokens)?.takeIf { it > 0 }
+        val effectiveTemp = api.temperature.takeIf { it.isFinite() }?.coerceIn(0.0, 2.0) ?: 0.0
         val reqBody = CompletionRequest(
             model = model,
             prompt = prompt,
-            temperature = 0.0,
-            maxTokens = maxTokens?.takeIf { it > 0 },
+            temperature = effectiveTemp,
+            maxTokens = effectiveMaxTokens,
         )
         val body = AppJson.encodeToString(CompletionRequest.serializer(), reqBody).toRequestBody(JSON_MEDIA)
         val requestBuilder = Request.Builder()
@@ -561,7 +578,7 @@ class ChatCompletionClient(
 
         val attempts = mutableListOf<String>()
 
-        val chatResult = execute(buildChatRequest(api, model, prompt, includeSystem = true, maxTokens = maxTokens))
+        val chatResult = execute(buildChatRequest(api, model, prompt, includeSystem = true, maxTokens = maxTokens), api.timeoutSec)
         if (chatResult.ok) {
             val content = extractContent(chatResult.raw)
             if (!content.isNullOrBlank()) return TextCallResult(content, responseWasTruncated(chatResult.raw))
@@ -572,7 +589,7 @@ class ChatCompletionClient(
             attempts += "chat(system):${chatResult.code} ${chatResult.message}${err?.let { " - ${humanizeProviderError(api, model, it)}" }.orEmpty()}"
         }
 
-        val chatLiteResult = execute(buildChatRequest(api, model, prompt, includeSystem = false, maxTokens = maxTokens))
+        val chatLiteResult = execute(buildChatRequest(api, model, prompt, includeSystem = false, maxTokens = maxTokens), api.timeoutSec)
         if (chatLiteResult.ok) {
             val content = extractContent(chatLiteResult.raw)
             if (!content.isNullOrBlank()) return TextCallResult(content, responseWasTruncated(chatLiteResult.raw))
@@ -586,7 +603,7 @@ class ChatCompletionClient(
         // /completions is a legacy fallback. Do not append a misleading 404 when the
         // OpenAI-chat endpoint has already rejected the selected model with a client error.
         if (shouldTryLegacyCompletion(chatResult, chatLiteResult)) {
-            val completionResult = execute(buildCompletionRequest(api, model, prompt, maxTokens))
+            val completionResult = execute(buildCompletionRequest(api, model, prompt, maxTokens), api.timeoutSec)
             if (completionResult.ok) {
                 val content = extractContent(completionResult.raw)
                 if (!content.isNullOrBlank()) return TextCallResult(content, responseWasTruncated(completionResult.raw))
@@ -614,7 +631,7 @@ class ChatCompletionClient(
 
             for ((label, request) in candidates) {
                 val res = try {
-                    execute(request)
+                    execute(request, timeoutSec = api.timeoutSec.coerceIn(15, 30))
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
@@ -656,7 +673,8 @@ class ChatCompletionClient(
                 VisionFormat.ImageField -> "vision(image)"
                 VisionFormat.ImagesTopLevel -> "vision(images)"
             }
-            val res = execute(buildVisionRequest(api, format, prompt, imageUrls, maxTokens))
+            val effectiveMaxTokens = api.maxTokensOverride?.takeIf { it > 0 } ?: maxTokens
+            val res = execute(buildVisionRequest(api, format, prompt, imageUrls, effectiveMaxTokens), api.timeoutSec)
             if (res.ok) {
                 val content = extractContent(res.raw)
                 if (!content.isNullOrBlank()) return content
